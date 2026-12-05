@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Dict, Iterator, List, Optional, Tuple
 import numpy as np
 
 from .catalog import CollectibleCatalog
@@ -14,7 +15,6 @@ from .models import (
     MatchState,
     PredictionResult,
     QUALITY_LABELS,
-    CATEGORY_NAMES,
 )
 
 BOARD_ROWS = 10
@@ -48,22 +48,59 @@ def _feasible_shapes_for_dashed(
     return feasible or [(1, 1)]
 
 
+@dataclass
+class _ItemPool:
+    items: List[Collectible]
+    cells: np.ndarray
+    probs: np.ndarray
+    mean_cells: float
+
+
+def _clued_total(
+    values: np.ndarray,
+    prior_values: np.ndarray,
+    quality_totals: Dict[int, float],
+    category_totals: Dict[int, float],
+    all_qualities_known: bool,
+    all_categories_known: bool,
+) -> float:
+    """Estimate the union of overlapping subtotals. Values exclude exact revealed items."""
+    if all_qualities_known:
+        return sum(quality_totals.values())
+    if all_categories_known:
+        return sum(category_totals.values())
+
+    # Reserve exact quality totals. Use each sampled row's category shares to
+    # estimate how much of a category clue is already included in that reserve.
+    remaining = values.copy()
+    reserved_by_category = np.zeros(values.shape[1])
+    total = sum(quality_totals.values())
+    for quality, target in quality_totals.items():
+        row = values[quality]
+        if not row.any():
+            # A positive OCR subtotal can belong to a group missed in this draw.
+            row = prior_values[quality]
+        if row.any():
+            reserved_by_category += row * (target / row.sum())
+        remaining[quality] = 0
+    for category, target in category_totals.items():
+        total += max(0.0, target - reserved_by_category[category])
+        remaining[:, category] = 0
+    return total + float(remaining.sum())
+
+
 class AuctionPredictor:
     def __init__(self, catalog: CollectibleCatalog, seed: Optional[int] = None) -> None:
         self.catalog = catalog
         self.rng = np.random.default_rng(seed)
 
-    def _build_pool_arrays(
-        self, items: List[Collectible]
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        values = np.array([it.value for it in items], dtype=np.float64)
+    def _pool(self, items: List[Collectible]) -> _ItemPool:
         cells = np.array([it.occupied_cells for it in items], dtype=np.int32)
-        quals = np.array([it.quality for it in items], dtype=np.int32)
-        cats = np.array([it.category_id for it in items], dtype=np.int32)
         weights = np.array([self.catalog.item_weight(it) for it in items], dtype=np.float64)
-        w_sum = weights.sum()
-        probs = weights / w_sum if w_sum > 0 else np.ones(len(items)) / max(1, len(items))
-        return values, cells, quals, cats, probs
+        if items:
+            total_weight = weights.sum()
+            weights = weights / total_weight if total_weight > 0 else np.full(len(items), 1 / len(items))
+        return _ItemPool(items, cells, weights, float(cells.mean()) if items else 0.0)
 
     def _estimate_box_cell_bounds(
         self, board_items: List[BoardItem], clues: AggregateClues
@@ -101,81 +138,45 @@ class AuctionPredictor:
         self,
         target_cells: int,
         target_count: Optional[int],
-        pool_arrays: Tuple[np.ndarray, np.ndarray, np.ndarray],
-    ) -> Tuple[float, int, int, Dict[int, List[float]]]:
-        """Sample items from precomputed (vals, cells, probs) to fill ~target_cells."""
-        vals, cells, probs = pool_arrays
-        n = len(vals)
-        if target_cells <= 0 or n == 0:
-            return 0.0, 0, 0, {}
-
-        total_val = 0.0
-        used_cells = 0
-        count = 0
-        by_size: Dict[int, List[float]] = {}
-
-        if target_count is not None and target_count > 0:
-            rem_c = target_cells
-            for k in range(target_count):
-                rem_k = target_count - k
-                avg_needed = rem_c / rem_k
-                if rem_k == 1:
-                    mask = cells == rem_c
-                    if mask.any():
-                        p = probs * mask
-                        if p.sum() <= 0:
-                            # 命中的物品权重全为 0（如大众场里只剩 Z 级 12 格），
-                            # 直接归一化会 0/0 变 NaN，退化为等概率
-                            p = mask.astype(np.float64)
-                        p /= p.sum()
-                    else:
-                        dist = np.abs(cells - rem_c) + 0.5
-                        p = probs / (dist ** 2)
-                        if p.sum() <= 0:
-                            p = 1.0 / (dist ** 2)
-                        p /= p.sum()
-                else:
-                    feasible = cells <= max(1, rem_c - (rem_k - 1))
-                    if feasible.any():
-                        dist = np.abs(cells - avg_needed) + 1.0
-                        p = (probs * feasible) / dist
-                        if p.sum() <= 0:
-                            p = feasible.astype(np.float64) / dist
-                        p /= p.sum()
-                    else:
-                        p = probs if probs.sum() > 0 else np.full(n, 1.0 / n)
-                idx = int(self.rng.choice(n, p=p))
-                v = float(vals[idx])
-                sz = int(cells[idx])
-                total_val += v
-                used_cells += sz
-                rem_c = max(0, rem_c - sz)
-                count += 1
-                by_size.setdefault(sz, []).append(v)
-            return total_val, used_cells, count, by_size
-
-        rem = target_cells
-        guard = 0
-        while rem > 0 and guard < 80:
-            guard += 1
-            fit = cells <= rem
+        pool: _ItemPool,
+        max_count: Optional[int],
+        spare_cells: Optional[int],
+    ) -> Iterator[Collectible]:
+        """Draw items within the cell and match-wide count budgets."""
+        if not pool.items:
+            return
+        remaining = target_cells
+        limit = target_cells if target_count is None else target_count
+        if max_count is not None:
+            limit = min(limit, max_count)
+        for k in range(limit):
+            # Leave at least one cell for every item still required elsewhere.
+            largest_fit = remaining if spare_cells is None else min(remaining, 1 + spare_cells)
+            fit = pool.cells <= largest_fit
             if not fit.any():
                 break
-            p = probs * fit
-            p_sum = p.sum()
-            if p_sum <= 0:
-                break
-            p /= p_sum
-            idx = int(self.rng.choice(n, p=p))
-            v = float(vals[idx])
-            sz = int(cells[idx])
-            total_val += v
-            used_cells += sz
-            rem -= sz
-            count += 1
-            by_size.setdefault(sz, []).append(v)
-
-        return total_val, used_cells, count, by_size
+            if target_count is None:
+                weights = pool.probs * fit
+            else:
+                slots = limit - k
+                feasible = fit & (pool.cells <= remaining - (slots - 1))
+                if feasible.any():
+                    fit = feasible
+                if slots == 1 and remaining <= largest_fit and (pool.cells == remaining).any():
+                    fit = pool.cells == remaining
+                distance = np.abs(pool.cells - remaining / slots)
+                penalty = (distance + 0.5) ** 2 if slots == 1 else distance + 1.0
+                weights = pool.probs * fit / penalty
+            weight_sum = weights.sum()
+            if weight_sum <= 0:
+                weights = fit.astype(np.float64)
+                weight_sum = weights.sum()
+            idx = int(self.rng.choice(len(pool.items), p=weights / weight_sum))
+            item = pool.items[idx]
+            remaining -= item.occupied_cells
+            if spare_cells is not None:
+                spare_cells -= item.occupied_cells - 1
+            yield item
 
     def predict(self, state: MatchState, n_sim: int = 2000) -> PredictionResult:
         notes: List[str] = []
@@ -269,7 +270,8 @@ class AuctionPredictor:
                 if filtered:
                     cands = filtered
 
-            vals, _, _, _, probs = self._build_pool_arrays(cands)
+            probs = self._pool(cands).probs
+            vals = np.array([it.value for it in cands])
             item_candidates.append(cands)
             item_probs.append(probs)
 
@@ -312,7 +314,6 @@ class AuctionPredictor:
 
         # 3. Prepare pools for constrained unknown simulation
         min_box_cells, max_box_cells = self._estimate_box_cell_bounds(board_items, clues)
-        max_q_allowed = clues.highest_quality or 5
 
         constrained_quals = {
             q
@@ -325,55 +326,56 @@ class AuctionPredictor:
             if st.total_cells is not None or st.count is not None
         }
 
-        # Pre-filter quality pools and category pools (strictly excluding pruned qualities!)
-        q_pools: Dict[int, List[Collectible]] = {
-            q: [
-                it
-                for it in self.catalog.items
-                if it.quality == q and it.quality not in excluded_quals_for_grey_and_unk
-            ]
-            for q in range(1, 6)
-        }
-        c_pools: Dict[int, List[Collectible]] = {
-            cid: [
-                it
-                for it in self.catalog.items
-                if it.category_id == cid
-                and it.quality not in excluded_quals_for_grey_and_unk
-                and it.quality not in constrained_quals
-            ]
-            for cid in range(1, 7)
-        }
-        # Fallback if excluding constrained_quals empties a category pool
-        for cid in range(1, 7):
-            if not c_pools[cid]:
-                c_pools[cid] = [
-                    it
-                    for it in self.catalog.items
-                    if it.category_id == cid and it.quality not in excluded_quals_for_grey_and_unk
-                ]
-
-        free_pool = [
-            it
-            for it in self.catalog.items
+        excluded_cats_for_unk.update(
+            cid for cid, st in clues.by_category.items()
+            if st.count == 0 or st.total_cells == 0 or st.total_value == 0
+        )
+        eligible = [
+            it for it in self.catalog.items
             if it.quality not in excluded_quals_for_grey_and_unk
-            and it.quality not in constrained_quals
-            and it.category_id not in constrained_cats
             and it.category_id not in excluded_cats_for_unk
         ]
-        if not free_pool:
-            free_pool = [
-                it for it in self.catalog.items if it.quality not in excluded_quals_for_grey_and_unk
-            ]
+        quality_pools = {
+            q: self._pool([it for it in eligible if it.quality == q])
+            for q in constrained_quals
+        }
+        after_quality = [it for it in eligible if it.quality not in constrained_quals]
+        category_pools = {
+            cid: self._pool([it for it in after_quality if it.category_id == cid])
+            for cid in constrained_cats
+        }
+        free = self._pool([it for it in after_quality if it.category_id not in constrained_cats])
 
-        # Precompute pool arrays ONCE outside the Monte Carlo loop
-        def _pack(items: List[Collectible]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-            v, c, _, _, pr = self._build_pool_arrays(items)
-            return v, c, pr
-
-        q_pool_arrs = {q: _pack(lst) for q, lst in q_pools.items()}
-        c_pool_arrs = {cid: _pack(lst) for cid, lst in c_pools.items()}
-        free_pool_arr = _pack(free_pool)
+        # Remove deterministic revealed values from both sets of clues before
+        # estimating the overlap. Their quality/category attribution is exact.
+        fixed_values = np.zeros((6, 7))
+        for candidates in item_candidates:
+            if len(candidates) == 1:
+                item = candidates[0]
+                fixed_values[item.quality, item.category_id] += item.value
+        fixed_total = fixed_values.sum()
+        quality_totals = {
+            q: max(0.0, row.total_value - fixed_values[q].sum())
+            for q, row in clues.by_quality.items() if row.total_value is not None
+        }
+        category_totals = {
+            cid: max(0.0, row.total_value - fixed_values[:, cid].sum())
+            for cid, row in clues.by_category.items() if row.total_value is not None
+        }
+        possible_items = {it.item_id: it for it in eligible}
+        for candidates in item_candidates:
+            if len(candidates) > 1:
+                possible_items.update((it.item_id, it) for it in candidates)
+        all_qualities_known = bool(quality_totals) and all(
+            it.quality in quality_totals for it in possible_items.values()
+        )
+        all_categories_known = bool(category_totals) and all(
+            it.category_id in category_totals for it in possible_items.values()
+        )
+        prior_values = np.zeros_like(fixed_values)
+        if quality_totals and category_totals:
+            for it in possible_items.values():
+                prior_values[it.quality, it.category_id] += it.value * self.catalog.item_weight(it)
 
         # 4. Run Monte Carlo simulations
         sim_totals = np.zeros(n_sim, dtype=np.float64)
@@ -390,123 +392,84 @@ class AuctionPredictor:
                 target_box = int(round(self.rng.triangular(min_box_cells, mode_c, max_box_cells)))
             else:
                 target_box = max_box_cells
-            sim_box_cells[s] = target_box
-
-            # Sample revealed items
-            k_val = 0.0
-            k_cells = 0
-            q_val: Dict[int, float] = {q: 0.0 for q in range(1, 6)}
-            q_cnt: Dict[int, int] = {q: 0 for q in range(1, 6)}
-            q_cel: Dict[int, int] = {q: 0 for q in range(1, 6)}
-            c_val: Dict[int, float] = {cid: 0.0 for cid in range(1, 7)}
-            c_cnt: Dict[int, int] = {cid: 0 for cid in range(1, 7)}
-            c_cel: Dict[int, int] = {cid: 0 for cid in range(1, 7)}
+            # Each sampled item contributes to both partitions and consumes
+            # the same box-wide item/cell budget, regardless of its source.
+            group_values = np.zeros((6, 7))
+            q_cnt = [0] * 6
+            q_cel = [0] * 6
+            c_cnt = [0] * 7
+            c_cel = [0] * 7
             size_vals: Dict[int, List[float]] = {}
+            used_count = 0
+            used_cells = 0
+            sampled_value = 0
 
-            for cands, probs in zip(item_candidates, item_probs):
-                idx = int(self.rng.choice(len(cands), p=probs))
-                it = cands[idx]
-                k_val += it.value
-                k_cells += it.occupied_cells
-                q_val[it.quality] += it.value
-                q_cnt[it.quality] += 1
-                q_cel[it.quality] += it.occupied_cells
-                c_val[it.category_id] += it.value
-                c_cnt[it.category_id] += 1
-                c_cel[it.category_id] += it.occupied_cells
-                size_vals.setdefault(it.occupied_cells, []).append(float(it.value))
+            def record(item: Collectible) -> None:
+                nonlocal used_count, used_cells, sampled_value
+                q, cid, cells = item.quality, item.category_id, item.occupied_cells
+                group_values[q, cid] += item.value
+                q_cnt[q] += 1
+                q_cel[q] += cells
+                c_cnt[cid] += 1
+                c_cel[cid] += cells
+                size_vals.setdefault(cells, []).append(item.value)
+                used_count += 1
+                used_cells += cells
+                sampled_value += item.value
 
-            # If in-game ref_min > k_val (e.g. a full-info high-value item wasn't exact-matched), floor k_val
-            if clues.ref_min is not None and k_val < clues.ref_min:
-                k_val = float(clues.ref_min)
-
-            rem_cells = max(0, target_box - k_cells)
-            sim_unk_cells[s] = rem_cells
-            u_val = 0.0
-
-            # Fill constrained qualities first
-            for q in constrained_quals:
-                if not q_pools[q]:
-                    continue
-                st = clues.by_quality[q]
-                need_cells = max(0, (st.total_cells - q_cel[q])) if st.total_cells is not None else None
-                need_cnt = max(0, (st.count - q_cnt[q])) if st.count is not None else None
-
-                if need_cells is None and need_cnt is not None and need_cnt > 0:
-                    # Estimate cells from count
-                    avg_c = float(np.mean([it.occupied_cells for it in q_pools[q]]))
-                    need_cells = min(rem_cells, max(need_cnt, int(round(need_cnt * avg_c))))
-                if need_cells is not None and need_cells > 0:
-                    fill_c = min(rem_cells, need_cells)
-                    v_add, c_add, cnt_add, sz_add = self._sample_to_fill_cells(
-                        fill_c, need_cnt, q_pool_arrs[q]
-                    )
-                    u_val += v_add
-                    q_val[q] += v_add
-                    q_cnt[q] += cnt_add
-                    q_cel[q] += c_add
-                    rem_cells = max(0, rem_cells - c_add)
-                    for sz, vlist in sz_add.items():
-                        size_vals.setdefault(sz, []).extend(vlist)
-
-            # Fill constrained categories next
-            for cid in constrained_cats:
-                if not c_pools[cid]:
-                    continue
-                st = clues.by_category[cid]
-                need_cells = max(0, (st.total_cells - c_cel[cid])) if st.total_cells is not None else None
-                need_cnt = max(0, (st.count - c_cnt[cid])) if st.count is not None else None
-                if need_cells is None and need_cnt is not None and need_cnt > 0:
-                    avg_c = float(np.mean([it.occupied_cells for it in c_pools[cid]]))
-                    need_cells = min(rem_cells, max(need_cnt, int(round(need_cnt * avg_c))))
-                if need_cells is not None and need_cells > 0:
-                    fill_c = min(rem_cells, need_cells)
-                    v_add, c_add, cnt_add, sz_add = self._sample_to_fill_cells(
-                        fill_c, need_cnt, c_pool_arrs[cid]
-                    )
-                    u_val += v_add
-                    c_val[cid] += v_add
-                    c_cnt[cid] += cnt_add
-                    c_cel[cid] += c_add
-                    rem_cells = max(0, rem_cells - c_add)
-                    for sz, vlist in sz_add.items():
-                        size_vals.setdefault(sz, []).extend(vlist)
-
-            # Fill remaining unconstrained cells
-            rem_total_cnt: Optional[int] = None
+            for candidates, probs in zip(item_candidates, item_probs):
+                idx = int(self.rng.choice(len(candidates), p=probs))
+                record(candidates[idx])
+            revealed_value, revealed_size = sampled_value, used_cells
+            k_val = max(revealed_value, clues.ref_min or 0)
             if clues.total_items is not None:
-                used_cnt = sum(q_cnt.values())
-                if clues.total_items > used_cnt:
-                    rem_total_cnt = clues.total_items - used_cnt
+                minimum_cells = used_cells + max(0, clues.total_items - used_count)
+                target_box = max(target_box, min(BOARD_CELLS, minimum_cells))
 
-            if rem_cells > 0:
-                v_add, c_add, cnt_add, sz_add = self._sample_to_fill_cells(
-                    rem_cells, rem_total_cnt, free_pool_arr
+            def fill(pool: _ItemPool, cells: int, count: Optional[int]) -> None:
+                slots = None if clues.total_items is None else max(0, clues.total_items - used_count)
+                budget = min(cells, target_box - used_cells)
+                spare_cells = None if slots is None else max(0, target_box - used_cells - slots)
+                for item in self._sample_to_fill_cells(budget, count, pool, slots, spare_cells):
+                    record(item)
+
+            # Satisfy grouped clues first. Category deficits already reflect
+            # the items drawn to satisfy quality clues.
+            for groups, pools, stats, counts, occupied in (
+                (constrained_quals, quality_pools, clues.by_quality, q_cnt, q_cel),
+                (constrained_cats, category_pools, clues.by_category, c_cnt, c_cel),
+            ):
+                for key in groups:
+                    row, pool = stats[key], pools[key]
+                    count = None if row.count is None else max(0, row.count - counts[key])
+                    if row.total_cells is not None:
+                        cells = row.total_cells - occupied[key]
+                    else:
+                        cells = round(count * pool.mean_cells)
+                    fill(pool, cells, count)
+
+            remaining_count = None if clues.total_items is None else max(0, clues.total_items - used_count)
+            fill(free, target_box - used_cells, remaining_count)
+            sim_box_cells[s] = used_cells
+            sim_unk_cells[s] = used_cells - revealed_size
+
+            total_v = k_val + sampled_value - revealed_value
+            if quality_totals or category_totals:
+                total_v = fixed_total + _clued_total(
+                    group_values - fixed_values, prior_values, quality_totals, category_totals,
+                    all_qualities_known, all_categories_known,
                 )
-                u_val += v_add
-                for sz, vlist in sz_add.items():
-                    size_vals.setdefault(sz, []).extend(vlist)
-
-            total_v = k_val + u_val
-
-            # Exact substitution for known total_value clues!
-            for q, st in clues.by_quality.items():
-                if st.total_value is not None:
-                    total_v = total_v - q_val[q] + st.total_value
-            for cid, st in clues.by_category.items():
-                if st.total_value is not None:
-                    total_v = total_v - c_val[cid] + st.total_value
 
             # Importance weighting for average-value clues
             log_w = 0.0
             for q, st in clues.by_quality.items():
                 if st.avg_value is not None and q_cnt[q] > 0:
-                    sim_avg = q_val[q] / q_cnt[q]
+                    sim_avg = group_values[q].sum() / q_cnt[q]
                     sigma = max(5000.0, 0.25 * st.avg_value)
                     log_w -= 0.5 * ((sim_avg - st.avg_value) / sigma) ** 2
             for cid, st in clues.by_category.items():
                 if st.avg_value is not None and c_cnt[cid] > 0:
-                    sim_avg = c_val[cid] / c_cnt[cid]
+                    sim_avg = group_values[:, cid].sum() / c_cnt[cid]
                     sigma = max(5000.0, 0.25 * st.avg_value)
                     log_w -= 0.5 * ((sim_avg - st.avg_value) / sigma) ** 2
             for sz, st in clues.by_cell_size.items():
@@ -516,7 +479,7 @@ class AuctionPredictor:
                     log_w -= 0.5 * ((sim_avg - st.avg_value) / sigma) ** 2
 
             sim_totals[s] = max(float(clues.ref_min or 0), total_v)
-            sim_knowns[s] = k_val
+            sim_knowns[s] = min(k_val, sim_totals[s])
             sim_unknowns[s] = max(0.0, sim_totals[s] - k_val)
             sim_weights[s] = math.exp(max(-30.0, log_w))
 
