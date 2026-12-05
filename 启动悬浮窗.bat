@@ -9,7 +9,7 @@ rem 关键：直接把 src 塞进 PYTHONPATH，绕开 editable 安装的 .pth
 rem （.pth 用 UTF-8 写、Python 3.11 用 GBK 读，路径含中文就必然导入失败）
 set "PYTHONPATH=%ROOT%src"
 set "VENV_PY=%ROOT%.venv\Scripts\python.exe"
-set "ARGS=--overlay"
+set "ARGS=--overlay --console"
 
 if exist "%VENV_PY%" goto run
 

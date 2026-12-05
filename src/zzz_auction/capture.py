@@ -4,7 +4,6 @@ import threading
 import time
 from typing import Callable, List, Optional
 
-import cv2
 import mss
 import numpy as np
 
@@ -39,7 +38,7 @@ class ScreenCaptureWorker:
         self.on_frame = on_frame
         self.monitor_index = monitor_index
         self.interval_sec = interval_sec
-        self._running = False
+        self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self.last_error: Optional[str] = None
@@ -48,7 +47,7 @@ class ScreenCaptureWorker:
 
     @property
     def running(self) -> bool:
-        return self._running
+        return self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set()
 
     def start(self, monitor_index: Optional[int] = None, interval_sec: Optional[float] = None) -> None:
         with self._lock:
@@ -56,16 +55,18 @@ class ScreenCaptureWorker:
                 self.monitor_index = monitor_index
             if interval_sec is not None:
                 self.interval_sec = max(0.3, float(interval_sec))
-            if self._running:
+            if self.running:
                 return
-            self._running = True
+            if self._thread is not None:
+                self._thread.join()
+            self._stop_event = threading.Event()
             self.last_error = None
-            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread = threading.Thread(target=self._loop, args=(self._stop_event,), daemon=True)
             self._thread.start()
 
     def stop(self) -> None:
         with self._lock:
-            self._running = False
+            self._stop_event.set()
 
     def capture_once(self) -> Optional[np.ndarray]:
         with mss.mss() as sct:
@@ -78,27 +79,27 @@ class ScreenCaptureWorker:
             frame = np.array(raw, dtype=np.uint8)[:, :, :3].copy()
             return frame
 
-    def _loop(self) -> None:
-        with mss.mss() as sct:
-            while self._running:
-                t0 = time.perf_counter()
-                try:
-                    idx = self.monitor_index
-                    if idx < 1 or idx >= len(sct.monitors):
-                        idx = 1
-                    mon = sct.monitors[idx]
-                    raw = sct.grab(mon)
-                    frame = np.array(raw, dtype=np.uint8)[:, :, :3]
-                    self.frame_count += 1
-                    self.on_frame(frame)
-                    self.last_error = None
-                except Exception as exc:
-                    self.last_error = str(exc)
-                elapsed = time.perf_counter() - t0
-                self.last_capture_ms = round(elapsed * 1000.0, 1)
-                # Always keep at least 0.35s breathing room so capture never pins CPU at 100%
-                sleep_s = max(0.35, self.interval_sec - elapsed)
-                # Sleep in short slices so stop() is responsive
-                end_t = time.perf_counter() + sleep_s
-                while self._running and time.perf_counter() < end_t:
-                    time.sleep(0.05)
+    def _loop(self, stop_event: threading.Event) -> None:
+        try:
+            with mss.mss() as sct:
+                while not stop_event.is_set():
+                    t0 = time.perf_counter()
+                    try:
+                        idx = self.monitor_index
+                        if idx < 1 or idx >= len(sct.monitors):
+                            idx = 1
+                        mon = sct.monitors[idx]
+                        raw = sct.grab(mon)
+                        frame = np.array(raw, dtype=np.uint8)[:, :, :3]
+                        self.frame_count += 1
+                        self.on_frame(frame)
+                        self.last_error = None
+                    except Exception as exc:
+                        self.last_error = str(exc)
+                    elapsed = time.perf_counter() - t0
+                    self.last_capture_ms = round(elapsed * 1000.0, 1)
+                    # Always keep at least 0.35s breathing room so capture never pins CPU at 100%
+                    sleep_s = max(0.35, self.interval_sec - elapsed)
+                    stop_event.wait(sleep_s)
+        except Exception as exc:
+            self.last_error = str(exc)
