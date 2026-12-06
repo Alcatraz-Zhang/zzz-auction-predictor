@@ -1,4 +1,4 @@
-# 绝区零 · 拍卖大亨实时预测器 (ZZZ Auction Predictor)
+拍卖大亨实时预测器 (ZZZ Auction Predictor)
 
 基于屏幕低频捕获 + OpenCV 12×10 盘面解析 + RapidOCR 线索识别 + 带约束蒙特卡洛模拟的
 「拍卖大亨」总价值实时预测工具。
