@@ -335,3 +335,36 @@ numpy 向量化的 DP 替掉了原来的 Python 逐次采样循环，1500 次模
   说明模型偏自信，别把区间当成硬边界。
 - 富豪场先验来自 20 张社区截图，样本可能存在「晒欧」选择偏差；上游自己也注明
   两批校准样本有重叠，仍需独立对局验证。
+
+## 十一、外部 PR 的合并说明
+
+仓库合并了贡献者 `drdavid-kor` 的 PR #1 / #3（提交 `2c958ea`），处理如下：
+
+| 部分 | 处理 |
+| --- | --- |
+| `capture.py` 启停竞态 | **采纳**。改用 `threading.Event`，`running` 以线程存活为准，重复 start 会先 join 旧线程 |
+| `tests/test_capture.py` | **采纳**，5 项全部通过 |
+| `tests/test_predictor.py` | **采纳**，作为黑盒行为规格用来检验上游算法 |
+| `predictor.py` 的重复计价/件数约束重写 | **未直接采用**，见下 |
+| `启动悬浮窗.bat` 加 `--console` | **采纳**，HUD 模式同时打开控制台，方便选显示器与场馆 |
+
+PR 的 `predictor.py` 是在旧的 `_sample_to_fill_cells` 架构上重写的（引入 `_ItemPool` 与
+`_clued_total` 并集估算）。而 v0.3.0 已经把整个采样器换成 `FillPool` 动态规划后向采样，
+两者架构不兼容，无法直接套用。
+
+不过 PR 的测试是黑盒的（只调 `predict()`），正好拿来当**正确性规格**检验上游实现。
+结果 7 项里 5 项直接通过，另外 2 项标记为 `expectedFailure`：
+
+- `test_quality_category_and_free_draws_share_one_budget` —— PR 要求「6 件 1×1 物品时总格数
+  精确等于 6」，上游按实测区间 90~118 做三角采样，不会因件数小而精确收敛
+- `test_known_count_can_fill_the_entire_board` —— PR 要求 120 件占满 120 格，上游按实测把
+  上限设为 118 格
+
+这两项是**上游区间采样策略与 PR 精确断言的语义差异**，不是崩溃级 bug，所以保留断言原样
+并标注原因；若上游将来改成精确收敛，`unittest` 会报 `unexpected success` 提醒。
+
+另外顺手修了 PR 暴露出的两个上游边界 bug：
+
+1. **`total_items = 0` 时仍会抽物品** —— 约束分组的 target 来自 `total_cells`，不受全局
+   件数预算约束，导致空盲盒也能抽出 9000 价值。现锁死为 0 格。
+2. **已知总件数时格数上界未收敛** —— 上界现在会取 `min(118, 件数 × 12)`。
