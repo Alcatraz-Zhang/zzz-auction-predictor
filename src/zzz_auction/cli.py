@@ -40,35 +40,41 @@ def main() -> None:
 
     # ---------- 悬浮 HUD 模式：服务跑在后台线程，主线程留给 WebView ----------
     if args.overlay:
+        from .config import load_config
         from .overlay import run_overlay
+
+        cfg = load_config()
+        try:
+            cfg["width"], cfg["height"] = (int(v) for v in args.overlay_size.lower().split("x"))
+        except Exception:
+            pass
+        if args.overlay_opacity:
+            cfg["opacity"] = args.overlay_opacity
+        if args.overlay_pos:
+            try:
+                cfg["pos"] = [int(v) for v in args.overlay_pos.split(",")]
+            except Exception:
+                pass
 
         threading.Thread(target=_run_server, args=(args.host, args.port), daemon=True).start()
         if not _wait_port(args.host, args.port):
             print("后端启动超时，请检查端口是否被占用。")
             return
 
-        try:
-            w, h = (int(v) for v in args.overlay_size.lower().split("x"))
-        except Exception:
-            w, h = 380, 330
-        pos = None
-        if args.overlay_pos:
-            try:
-                px, py = (int(v) for v in args.overlay_pos.split(","))
-                pos = (px, py)
-            except Exception:
-                pos = None
-
         if args.console:
             threading.Thread(
                 target=lambda: (time.sleep(0.8), webbrowser.open(url)), daemon=True
             ).start()
 
+        hk = cfg.get("hotkeys", {})
         print(f"悬浮 HUD 已启动，后端: {url}")
-        print("热键: Ctrl+Alt+O 鼠标穿透 | Ctrl+Alt+H 显示/隐藏 | Ctrl+Alt+↑↓ 透明度")
+        print("热键: %s 穿透 | %s 显示/隐藏 | %s / %s 透明度"
+              % (hk.get("click_through", "-"), hk.get("toggle_visible", "-"),
+                 hk.get("opacity_up", "-"), hk.get("opacity_down", "-")))
+        print("热键想改：控制台「悬浮窗设置」里改，或直接编辑 hud_config.json")
         print("关闭悬浮窗即退出。")
         try:
-            run_overlay(url, width=w, height=h, opacity=args.overlay_opacity, pos=pos)
+            run_overlay(url, cfg)
         except ImportError:
             print("未安装 pywebview，退回浏览器版 HUD（请手动置顶浏览器窗口）。")
             print(f"请访问: {url}/hud")

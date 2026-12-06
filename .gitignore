@@ -17,3 +17,6 @@ temp-files/
 Thumbs.db
 .vscode/
 .idea/
+
+# 个人配置（热键/位置/透明度），每台机器不同
+hud_config.json

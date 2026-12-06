@@ -350,7 +350,8 @@
       </div>
     </div>
 
-    <!-- Right: 12x10 Board Preview -->
+    <!-- Right: 12x10 Board Preview + HUD 设置 -->
+    <div style="display:flex;flex-direction:column;gap:16px;">
     <div class="card">
       <div class="card-title">
         <span>12×10 盘面识别实时核对（虚线=仅品质无轮廓）</span>
@@ -366,6 +367,31 @@
         <span><b style="color:var(--grey)">■</b> 灰(仅轮廓)</span>
         <span>简写: 战/工/珠/音/收/服</span>
       </div>
+    </div>
+
+    <!-- 悬浮窗设置 -->
+    <div class="card">
+      <div class="card-title">
+        <span>悬浮窗热键（点输入框后直接按组合键）</span>
+        <span id="hudActive" style="font-size:12px;color:var(--muted);">检测中…</span>
+      </div>
+      <div id="hotkeyList" style="display:flex;flex-direction:column;gap:8px;"></div>
+      <div style="display:flex;align-items:center;gap:10px;margin-top:12px;font-size:13px;">
+        <span style="color:var(--muted);">初始透明度</span>
+        <input id="hudOpacity" type="range" min="30" max="100" step="2" value="92"
+               style="flex:1;padding:0;" />
+        <span id="hudOpacityVal" style="width:42px;text-align:right;">92%</span>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;margin-top:12px;">
+        <button class="primary" onclick="saveHudConfig()">保存并立即生效</button>
+        <button onclick="resetHudConfig()">恢复默认</button>
+        <span id="hudMsg" style="font-size:12px;"></span>
+      </div>
+      <div style="font-size:11px;color:var(--muted);margin-top:8px;line-height:1.6;">
+        热键也可直接编辑项目根目录的 <code>hud_config.json</code>，改完重开悬浮窗即可。
+        显示「被占用」说明该组合键已被其它软件抢占，换一个即可。
+      </div>
+    </div>
     </div>
   </div>
 
@@ -647,6 +673,149 @@
       }
     }
 
+
+    // ---------------- 悬浮窗设置 ----------------
+    let HUD_HOTKEYS = [];
+    const KEYMAP = {
+      ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right",
+      " ": "space", Escape: "esc", Enter: "enter", Tab: "tab",
+      Backspace: "backspace", Home: "home", End: "end",
+      PageUp: "pageup", PageDown: "pagedown", Insert: "insert", Delete: "delete",
+    };
+
+    function comboFromEvent(e) {
+      const parts = [];
+      if (e.ctrlKey) parts.push("ctrl");
+      if (e.altKey) parts.push("alt");
+      if (e.shiftKey) parts.push("shift");
+      if (e.metaKey) parts.push("win");
+      const raw = e.key;
+      if (["Control", "Alt", "Shift", "Meta"].includes(raw)) return null;
+      let key;
+      if (raw.length === 1) key = raw.toLowerCase();
+      else if (KEYMAP[raw]) key = KEYMAP[raw];
+      else if (/^F\d{1,2}$/.test(raw)) key = raw.toLowerCase();
+      else return null;
+      parts.push(key);
+      return parts.join("+");
+    }
+
+    function renderHotkeys(list, status) {
+      HUD_HOTKEYS = list;
+      const box = document.getElementById("hotkeyList");
+      box.innerHTML = list.map(h => {
+        const bad = status && status[h.name] === false;
+        const color = bad ? "#ef4444" : "var(--text)";
+        const flag = bad
+          ? '<span class="hk-bad" style="color:#ef4444;font-size:11px;">★被占用</span>'
+          : "";
+        return '<div style="display:flex;align-items:center;gap:8px;">'
+          + '<span style="width:120px;font-size:12px;color:var(--muted);">' + h.label + '</span>'
+          + '<input class="hk-input" data-name="' + h.name + '" readonly value="' + h.value + '"'
+          + ' placeholder="点击后按组合键"'
+          + ' style="flex:1;font-family:Consolas,monospace;color:' + color + ';cursor:pointer;" />'
+          + flag
+          + '</div>';
+      }).join("");
+
+      box.querySelectorAll(".hk-input").forEach(inp => {
+        inp.addEventListener("keydown", (e) => {
+          e.preventDefault();
+          const combo = comboFromEvent(e);
+          if (combo) {
+            inp.value = combo;
+            inp.style.color = "var(--text)";
+            const flag = inp.parentElement.querySelector(".hk-bad");
+            if (flag) flag.remove();
+          }
+        });
+        inp.addEventListener("focus", () => { inp.select(); });
+      });
+    }
+
+    async function loadHudConfig() {
+      try {
+        const res = await fetch("/api/hud/config?t=" + Date.now(), { cache: "no-store" });
+        const d = await res.json();
+        renderHotkeys(d.hotkeys || [], d.status || {});
+        const op = (d.config && d.config.opacity) || 92;
+        document.getElementById("hudOpacity").value = op;
+        document.getElementById("hudOpacityVal").textContent = op + "%";
+        const tag = document.getElementById("hudActive");
+        tag.textContent = d.active ? "悬浮窗运行中" : "未启动悬浮窗（设置仍会保存）";
+        tag.style.color = d.active ? "var(--green)" : "var(--muted)";
+      } catch (e) {
+        document.getElementById("hudActive").textContent = "读取失败";
+      }
+    }
+
+    function collectHotkeys() {
+      const out = {};
+      document.querySelectorAll(".hk-input").forEach(inp => {
+        out[inp.dataset.name] = inp.value.trim();
+      });
+      return out;
+    }
+
+    function hudMsg(text, ok) {
+      const el = document.getElementById("hudMsg");
+      el.textContent = text;
+      el.style.color = ok ? "var(--green)" : "#ef4444";
+      setTimeout(() => { el.textContent = ""; }, 6000);
+    }
+
+    async function saveHudConfig() {
+      const hotkeys = collectHotkeys();
+      const opacity = parseInt(document.getElementById("hudOpacity").value, 10);
+      try {
+        const res = await fetch("/api/hud/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ hotkeys: hotkeys, opacity: opacity }),
+        });
+        const d = await res.json();
+        if (!res.ok) { hudMsg(d.detail || "保存失败", false); return; }
+        renderHotkeys(d.hotkeys || [], d.status || {});
+        const failed = Object.entries(d.status || {}).filter(kv => kv[1] === false);
+        if (failed.length) {
+          const names = failed.map(kv => {
+            const it = (d.hotkeys || []).find(x => x.name === kv[0]);
+            return it ? it.label : kv[0];
+          });
+          hudMsg("已保存，但「" + names.join("」「") + "」被其它程序占用，请换组合键", false);
+        } else {
+          hudMsg("已保存并立即生效", true);
+        }
+      } catch (e) {
+        hudMsg("保存失败：" + e, false);
+      }
+    }
+
+    async function resetHudConfig() {
+      try {
+        const res = await fetch("/api/hud/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            hotkeys: {
+              click_through: "ctrl+alt+p", toggle_visible: "ctrl+alt+h",
+              opacity_up: "ctrl+alt+up", opacity_down: "ctrl+alt+down",
+            },
+            opacity: 92,
+          }),
+        });
+        const d = await res.json();
+        renderHotkeys(d.hotkeys || [], d.status || {});
+        document.getElementById("hudOpacity").value = 92;
+        document.getElementById("hudOpacityVal").textContent = "92%";
+        hudMsg("已恢复默认", true);
+      } catch (e) { hudMsg("恢复失败：" + e, false); }
+    }
+
+    document.getElementById("hudOpacity").addEventListener("input", (e) => {
+      document.getElementById("hudOpacityVal").textContent = e.target.value + "%";
+    });
+
     async function pollLoop() {
       await pollState();
       setTimeout(pollLoop, 800);
@@ -654,6 +823,7 @@
 
     loadMonitors();
     onKindChange();
+    loadHudConfig();
     pollLoop();
   </script>
 </body>

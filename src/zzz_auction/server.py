@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from .capture import ScreenCaptureWorker, list_monitors
 from .catalog import CollectibleCatalog, VENUE_PROFILES
+from .config import hotkey_items, load_config, save_config
 from .models import (
     CATEGORY_NAMES,
     LABEL_TO_QUALITY,
@@ -117,6 +118,76 @@ def index():
 def hud():
     """悬浮 HUD 专用的精简页面（也可直接在浏览器里打开）。"""
     return FileResponse(str(STATIC_DIR / "hud.html"))
+
+
+class HudConfigReq(BaseModel):
+    hotkeys: Optional[dict] = None
+    opacity: Optional[int] = None
+
+
+@app.get("/api/hud/config")
+def get_hud_config():
+    from .overlay import get_active_controller
+
+    cfg = load_config()
+    ctrl = get_active_controller()
+    return {
+        "config": cfg,
+        "hotkeys": hotkey_items(cfg),
+        "status": ctrl.hotkey_status() if ctrl else {},
+        "active": ctrl is not None,
+    }
+
+
+@app.post("/api/hud/config")
+def update_hud_config(req: HudConfigReq):
+    from .overlay import get_active_controller
+    from .winutil import format_hotkey, parse_hotkey
+
+    cfg = load_config()
+    if req.opacity is not None:
+        cfg["opacity"] = max(15, min(100, int(req.opacity)))
+    if req.hotkeys:
+        merged = dict(cfg.get("hotkeys", {}))
+        for name, spec in req.hotkeys.items():
+            if name not in merged:
+                continue
+            if spec in (None, ""):
+                # 留空会导致「穿透」开启后无法用热键关掉，直接拒绝
+                raise HTTPException(status_code=400, detail=f"「{name}」不能为空")
+            if parse_hotkey(spec) is None:
+                raise HTTPException(status_code=400, detail=f"热键格式无效: {spec}")
+            merged[name] = spec
+        # 同一组合键不能绑两个动作，否则后注册的那个必然失败
+        seen = {}
+        for name, spec in merged.items():
+            key = parse_hotkey(spec)
+            if key is None:
+                continue
+            if key in seen:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{format_hotkey(*key)} 被重复绑定到「{seen[key]}」和「{name}」",
+                )
+            seen[key] = name
+        cfg["hotkeys"] = merged
+
+    cfg = save_config(cfg)
+    ctrl = get_active_controller()
+    status = ctrl.reload_hotkeys(cfg) if ctrl else {}
+    return {"config": cfg, "hotkeys": hotkey_items(cfg), "status": status, "active": ctrl is not None}
+
+
+@app.post("/api/hud/probe")
+def probe_hud_hotkey(req: HudConfigReq):
+    """保存前先探一下组合键有没有被别的程序占用。"""
+    from .winutil import parse_hotkey, probe_hotkey
+
+    result = {}
+    for name, spec in (req.hotkeys or {}).items():
+        parsed = parse_hotkey(spec)
+        result[name] = None if parsed is None else probe_hotkey(*parsed)
+    return {"available": result}
 
 
 @app.get("/api/monitors")

@@ -14,6 +14,7 @@ import time
 from typing import Optional
 
 from . import winutil
+from .config import HOTKEY_META, load_config
 
 HUD_TITLE = "ZZZ-AUCTION-HUD"
 OPACITY_STEPS = (100, 88, 76, 64, 52, 40)
@@ -22,15 +23,16 @@ OPACITY_STEPS = (100, 88, 76, 64, 52, 40)
 class HudController:
     """管理 HUD 窗口的原生属性，并把它暴露给页面 JS 调用。"""
 
-    def __init__(self, opacity: int = 92, pos: Optional[tuple] = None) -> None:
+    def __init__(self, cfg: Optional[dict] = None) -> None:
+        self.cfg = cfg or load_config()
         self.hwnd: Optional[int] = None
-        self.opacity_index = self._nearest_step(opacity)
+        self.opacity_index = self._nearest_step(int(self.cfg.get("opacity", 92)))
         self.click_through = True
         self._visible = True
         self._hotkeys: Optional[winutil.HotkeyListener] = None
         self._window = None
-        self._pos = pos
-        self._width = 380
+        self._pos = self.cfg.get("pos")
+        self._width = int(self.cfg.get("width", 380))
         self._fitted_height = 0
 
     # ---------- 内部 ----------
@@ -86,15 +88,42 @@ class HudController:
         margin = 24
         winutil.move_window(self.hwnd, ax + aw - w - margin, ay + margin)
 
+    def _hotkey_bindings(self):
+        """把配置里的热键字符串翻成 (name, mods, vk, callback)，解析失败的直接跳过。"""
+        actions = {
+            "click_through": self.toggle_click_through,
+            "toggle_visible": self.toggle_visible,
+            "opacity_up": self.opacity_up,
+            "opacity_down": self.opacity_down,
+        }
+        bindings = []
+        for name, cb in actions.items():
+            spec = self.cfg.get("hotkeys", {}).get(name, "")
+            parsed = winutil.parse_hotkey(spec)
+            if parsed is None:
+                continue
+            mods, vk = parsed
+            bindings.append((name, mods, vk, cb))
+        return bindings
+
     def _start_hotkeys(self) -> None:
-        hk = winutil.HotkeyListener()
-        # Ctrl+Alt+O 鼠标穿透 / Ctrl+Alt+H 显示隐藏 / Ctrl+Alt+↑↓ 透明度
-        hk.register(winutil.MOD_CONTROL | winutil.MOD_ALT, ord("O"), self.toggle_click_through)
-        hk.register(winutil.MOD_CONTROL | winutil.MOD_ALT, ord("H"), self.toggle_visible)
-        hk.register(winutil.MOD_CONTROL | winutil.MOD_ALT, 0x26, self.opacity_up)     # VK_UP
-        hk.register(winutil.MOD_CONTROL | winutil.MOD_ALT, 0x28, self.opacity_down)   # VK_DOWN
-        hk.start()
-        self._hotkeys = hk
+        self._hotkeys = winutil.HotkeyListener()
+        self._hotkeys.start(self._hotkey_bindings())
+
+    def hotkey_status(self) -> dict:
+        """每个热键是否注册成功。False 通常意味着被其它程序占用。"""
+        status = self._hotkeys.status if self._hotkeys else {}
+        return {name: bool(status.get(name, False)) for name in HOTKEY_META}
+
+    def reload_hotkeys(self, new_cfg: dict) -> dict:
+        """热重载：换绑并返回注册结果（含冲突信息）。"""
+        self.cfg = new_cfg
+        if self._hotkeys is None:
+            return {}
+        self._hotkeys.apply(self._hotkey_bindings())
+        # 换绑在消息线程里异步执行，等它跑完再读状态
+        time.sleep(0.25)
+        return self.hotkey_status()
 
     def shutdown(self) -> None:
         if self._hotkeys:
@@ -177,19 +206,27 @@ class HudController:
             pass
 
 
-def run_overlay(
-    url: str,
-    width: int = 380,
-    height: int = 330,
-    opacity: int = 92,
-    pos: Optional[tuple] = None,
-) -> None:
+_active_controller: Optional[HudController] = None
+
+
+def get_active_controller() -> Optional[HudController]:
+    """给后端 API 用：拿到当前运行中的 HUD 控制器（没有悬浮窗时返回 None）。"""
+    return _active_controller
+
+
+def run_overlay(url: str, cfg: Optional[dict] = None) -> None:
     """阻塞运行悬浮窗（必须在主线程调用）。"""
+    global _active_controller
     import webview  # 延迟导入，非 overlay 模式不需要
 
+    cfg = cfg or load_config()
+    width = int(cfg.get("width", 380))
+    height = int(cfg.get("height", 330))
+
     hud_url = url.rstrip("/") + "/hud"
-    controller = HudController(opacity=opacity, pos=pos)
+    controller = HudController(cfg)
     controller._width = width
+    _active_controller = controller
 
     window = webview.create_window(
         HUD_TITLE,
@@ -220,3 +257,4 @@ def run_overlay(
         webview.start(_bootstrap, window, debug=False)
     finally:
         controller.shutdown()
+        _active_controller = None

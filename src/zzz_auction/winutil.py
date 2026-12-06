@@ -248,51 +248,166 @@ def primary_work_area() -> Tuple[int, int, int, int]:
     return 0, 0, _user32.GetSystemMetrics(0), _user32.GetSystemMetrics(1)
 
 
+_MODIFIER_ALIASES = {
+    "ctrl": MOD_CONTROL, "control": MOD_CONTROL,
+    "alt": MOD_ALT,
+    "shift": MOD_SHIFT,
+    "win": MOD_WIN, "super": MOD_WIN, "meta": MOD_WIN,
+}
+
+_VK_NAMES = {
+    "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+    "space": 0x20, "tab": 0x09, "enter": 0x0D, "return": 0x0D,
+    "esc": 0x1B, "escape": 0x1B, "backspace": 0x08,
+    "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
+    "insert": 0x2D, "delete": 0x2E,
+    "minus": 0xBD, "equal": 0xBB, "comma": 0xBC, "period": 0xBE,
+}
+for _i in range(1, 13):
+    _VK_NAMES["f%d" % _i] = 0x6F + _i
+
+_VK_DISPLAY = {
+    0x26: "↑", 0x28: "↓", 0x25: "←", 0x27: "→",
+    0x20: "Space", 0x09: "Tab", 0x0D: "Enter", 0x1B: "Esc",
+    0x08: "Backspace", 0x24: "Home", 0x23: "End",
+    0x21: "PgUp", 0x22: "PgDn", 0x2D: "Insert", 0x2E: "Delete",
+    0xBD: "-", 0xBB: "=", 0xBC: ",", 0xBE: ".",
+}
+
+
+def parse_hotkey(spec: str) -> Optional[Tuple[int, int]]:
+    """把 "ctrl+alt+o" / "Ctrl+Alt+Up" 解析成 (modifiers, vk)。解析失败返回 None。"""
+    if not spec or not isinstance(spec, str):
+        return None
+    parts = [p.strip().lower() for p in spec.replace(" ", "").split("+") if p.strip()]
+    if not parts:
+        return None
+    mods = 0
+    vk: Optional[int] = None
+    for p in parts:
+        if p in _MODIFIER_ALIASES:
+            mods |= _MODIFIER_ALIASES[p]
+        elif p in _VK_NAMES:
+            vk = _VK_NAMES[p]
+        elif len(p) == 1 and (p.isalnum()):
+            vk = ord(p.upper())
+        else:
+            return None
+    if vk is None:
+        return None
+    return mods, vk
+
+
+def format_hotkey(mods: int, vk: int) -> str:
+    """(modifiers, vk) -> "Ctrl+Alt+O"，用于界面显示。"""
+    parts = []
+    if mods & MOD_CONTROL:
+        parts.append("Ctrl")
+    if mods & MOD_ALT:
+        parts.append("Alt")
+    if mods & MOD_SHIFT:
+        parts.append("Shift")
+    if mods & MOD_WIN:
+        parts.append("Win")
+    key = _VK_DISPLAY.get(vk)
+    if key is None:
+        if 0x70 <= vk <= 0x7B:
+            key = "F%d" % (vk - 0x6F)
+        elif 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
+            key = chr(vk)
+        else:
+            key = "VK_%02X" % vk
+    parts.append(key)
+    return "+".join(parts)
+
+
+def probe_hotkey(mods: int, vk: int) -> bool:
+    """临时注册一下再注销，用来判断组合键是否已被其它程序占用。"""
+    if not IS_WINDOWS:
+        return True
+    hid = 0x7FFF
+    if not _user32.RegisterHotKey(None, hid, mods | MOD_NOREPEAT, vk):
+        return False
+    _user32.UnregisterHotKey(None, hid)
+    return True
+
+
 class HotkeyListener:
     """独立线程里跑 RegisterHotKey + GetMessage 循环。
 
     不需要管理员权限，也不需要键盘钩子，比 keyboard 库干净得多。
+    支持运行中动态换绑（apply），换绑结果通过 status 暴露，方便界面提示「被占用」。
     """
 
+    WM_APP_REBIND = 0x8001
+
     def __init__(self) -> None:
-        self._bindings: List[Tuple[int, int, int, Callable[[], None]]] = []
+        self._bindings: List[Tuple[str, int, int, Callable[[], None]]] = []
+        self._pending: Optional[List[Tuple[str, int, int, Callable[[], None]]]] = None
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._thread_id: Optional[int] = None
+        self._lock = threading.Lock()
+        self._handlers: Dict[int, Callable[[], None]] = {}
+        self._ids: Dict[str, int] = {}
+        self.status: Dict[str, bool] = {}
         self._next_id = 1
 
-    def register(self, modifiers: int, vk: int, callback: Callable[[], None]) -> None:
-        hid = self._next_id
-        self._next_id += 1
-        self._bindings.append((hid, modifiers, vk, callback))
+    def apply(self, bindings: List[Tuple[str, int, int, Callable[[], None]]]) -> None:
+        """替换全部绑定。bindings 为 (name, modifiers, vk, callback)。"""
+        with self._lock:
+            self._pending = list(bindings)
+        if self._thread_id:
+            _user32.PostThreadMessageW(self._thread_id, self.WM_APP_REBIND, 0, 0)
 
-    def start(self) -> None:
-        if not IS_WINDOWS or not self._bindings or self._thread is not None:
+    def start(self, bindings: List[Tuple[str, int, int, Callable[[], None]]]) -> None:
+        if not IS_WINDOWS or self._thread is not None:
             return
+        with self._lock:
+            self._pending = list(bindings)
         self._thread = threading.Thread(target=self._run, name="hotkeys", daemon=True)
         self._thread.start()
 
+    def _unregister_all(self) -> None:
+        for hid in self._ids.values():
+            _user32.UnregisterHotKey(None, hid)
+        self._ids.clear()
+        self._handlers.clear()
+
+    def _register_all(self) -> None:
+        with self._lock:
+            bindings, self._pending = self._pending, None
+        if bindings is None:
+            return
+        self.status = {}
+        for name, mods, vk, cb in bindings:
+            hid = self._next_id
+            self._next_id += 1
+            ok = bool(_user32.RegisterHotKey(None, hid, mods | MOD_NOREPEAT, vk))
+            self.status[name] = ok
+            if ok:
+                self._ids[name] = hid
+                self._handlers[hid] = cb
+
     def _run(self) -> None:
         self._thread_id = _kernel32.GetCurrentThreadId()
-        ok_ids = set()
-        for hid, mods, vk, _cb in self._bindings:
-            if _user32.RegisterHotKey(None, hid, mods | MOD_NOREPEAT, vk):
-                ok_ids.add(hid)
-        handlers = {hid: cb for hid, _m, _v, cb in self._bindings}
+        self._register_all()
         msg = wintypes.MSG()
         while not self._stop.is_set():
             got = _user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
             if got == 0 or got == -1:
                 break
             if msg.message == WM_HOTKEY:
-                cb = handlers.get(int(msg.wParam))
+                cb = self._handlers.get(int(msg.wParam))
                 if cb is not None:
                     try:
                         cb()
                     except Exception:
                         pass
-        for hid in ok_ids:
-            _user32.UnregisterHotKey(None, hid)
+            elif msg.message == self.WM_APP_REBIND:
+                self._unregister_all()
+                self._register_all()
+        self._unregister_all()
 
     def stop(self) -> None:
         self._stop.set()

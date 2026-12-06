@@ -63,13 +63,60 @@
 会出现一个置顶小窗，显示：期望总价值、核心区间、建议出价、稳健止损、已露/未知格数、
 12×10 迷你盘面缩略图。
 
-| 热键 | 作用 |
+| 默认热键 | 作用 |
 | --- | --- |
-| `Ctrl+Alt+O` | 切换鼠标穿透（开启后点击直接落到游戏里） |
+| `Ctrl+Alt+P` | 切换鼠标穿透（开启后点击直接落到游戏里） |
 | `Ctrl+Alt+H` | 显示 / 隐藏 HUD |
 | `Ctrl+Alt+↑` / `↓` | 调整不透明度 |
 
-默认开启鼠标穿透。按 `Ctrl+Alt+O` 后可以拖标题栏移动、拖右下角边缘缩放或点击场馆标签，操作完成后再按一次恢复穿透。
+默认开启鼠标穿透。按 `Ctrl+Alt+P` 后可以拖标题栏移动、拖右下角边缘缩放或点击场馆标签，操作完成后再按一次恢复穿透。
+
+### 热键冲突了怎么办
+
+热键存在项目根目录的 `hud_config.json`，**两种改法都不用动代码**：
+
+**方法一：控制台里改（推荐）**
+
+网页控制台右下角有「悬浮窗热键」面板：
+
+1. 点一下要改的输入框
+2. **直接按你想用的组合键**（会自动填入，例如 `Ctrl+Alt+P`）
+3. 点「保存并立即生效」
+
+保存后会立刻重新注册，**不用重启悬浮窗**。如果某个组合键已被其它软件占用，
+面板会标红「★被占用」并提示换一个 —— 这是真的调了 Windows `RegisterHotKey`
+拿到的结果，不是猜的。
+
+> ⚠️ 不要以为 `Ctrl+Alt+O` 这种“看起来没人用”的键就安全。
+> 实测这台机器上 `Ctrl+Alt+O`、`Ctrl+Shift+O`、`Ctrl+Alt+T`、`Ctrl+Alt+M` 全都已被占用，
+> 所以默认值从 O 改成了 P。
+
+**方法二：直接改配置文件**
+
+```json
+{
+  "hotkeys": {
+    "click_through": "ctrl+alt+p",
+    "toggle_visible": "ctrl+alt+h",
+    "opacity_up": "ctrl+alt+up",
+    "opacity_down": "ctrl+alt+down"
+  },
+  "opacity": 92,
+  "width": 380,
+  "height": 330,
+  "pos": null
+}
+```
+
+支持 `ctrl` / `alt` / `shift` / `win` 修饰键，主键可写字母、数字、`F1`~`F12`、
+`up` / `down` / `left` / `right`、`space` / `tab` / `enter` / `esc` 等。
+改完重开悬浮窗生效。
+
+几个约束：
+
+- 四个热键**不能留空**（否则一旦开了穿透就再也关不掉）
+- 不能把两个动作绑到同一个组合键（后端会直接拒绝并说明冲突的是哪两个）
+- 格式写错（如 `ctrl+foo`）会返回明确错误，不会静默失败
 
 **注意事项：**
 
@@ -144,8 +191,9 @@ src/zzz_auction/capture.py      mss 低频后台截屏
 src/zzz_auction/server.py       FastAPI 后端
 src/zzz_auction/static/index.html   完整网页控制台
 src/zzz_auction/static/hud.html     悬浮 HUD 精简界面
+src/zzz_auction/config.py       热键/透明度/位置配置（hud_config.json）
 src/zzz_auction/overlay.py      悬浮窗（WebView2 + 原生窗口属性）
-src/zzz_auction/winutil.py      置顶 / 透明度 / 鼠标穿透 / 截图排除 / 全局热键
+src/zzz_auction/winutil.py      置顶 / 透明度 / 鼠标穿透 / 截图排除 / 可换绑热键
 tests/test_joint_clues.py       联合线索推理的回归测试（8 项）
 research/replay.py              四局录像的基准回放脚本
 ```

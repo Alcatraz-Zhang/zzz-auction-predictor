@@ -120,9 +120,9 @@
     <span class="venue" id="venue" title="点击切换场次">--</span>
     <span class="phase" id="phase">等待进入拍卖…</span>
     <span class="tools">
-      <button class="tbtn" id="btnThrough" title="鼠标穿透 (Ctrl+Alt+O)">穿透</button>
-      <button class="tbtn" id="btnOpacity" title="调节透明度 (Ctrl+Alt+↑ / ↓)">◐</button>
-      <button class="tbtn" id="btnHide" title="隐藏 HUD (Ctrl+Alt+H)">—</button>
+      <button class="tbtn" id="btnThrough" title="鼠标穿透">穿透</button>
+      <button class="tbtn" id="btnOpacity" title="调节透明度">◐</button>
+      <button class="tbtn" id="btnHide" title="隐藏 HUD">—</button>
     </span>
   </div>
 
@@ -328,6 +328,22 @@ async function autoFit() {
   }
 }
 
+async function loadHotkeyTips() {
+  try {
+    const res = await fetch("/api/hud/config?t=" + Date.now(), { cache: "no-store" });
+    const d = await res.json();
+    const map = {};
+    for (const h of d.hotkeys || []) map[h.name] = h.value;
+    const pretty = (v) => (v || "").replace(/ctrl/g, "Ctrl").replace(/alt/g, "Alt")
+      .replace(/shift/g, "Shift").replace(/\+up/, "+↑").replace(/\+down/, "+↓").toUpperCase()
+      .replace("CTRL", "Ctrl").replace("ALT", "Alt").replace("SHIFT", "Shift");
+    if (map.click_through) document.getElementById("btnThrough").title = "鼠标穿透 (" + pretty(map.click_through) + ")";
+    if (map.opacity_up) document.getElementById("btnOpacity").title =
+      "调节透明度 (" + pretty(map.opacity_up) + " / " + pretty(map.opacity_down) + ")";
+    if (map.toggle_visible) document.getElementById("btnHide").title = "隐藏 HUD (" + pretty(map.toggle_visible) + ")";
+  } catch (e) {}
+}
+
 window.addEventListener("pywebviewready", () => {
   if (!hasApi()) return;
   document.getElementById("btnThrough").classList.add("on");
@@ -335,6 +351,7 @@ window.addEventListener("pywebviewready", () => {
   setTimeout(() => { fitted = false; autoFit(); }, 1400);
 });
 
+loadHotkeyTips();
 poll();
 </script>
 </body>
