@@ -18,6 +18,10 @@ HOTKEY_META: Dict[str, Dict[str, str]] = {
     "toggle_visible": {"label": "显示 / 隐藏 HUD", "hint": "热键永远可用，穿透时也能按"},
     "opacity_up": {"label": "提高不透明度", "hint": ""},
     "opacity_down": {"label": "降低不透明度", "hint": ""},
+    "capture_toggle": {
+        "label": "切换截图可见性",
+        "hint": "按一下能被截图/录屏拍到，再按一下恢复隐藏",
+    },
 }
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -27,6 +31,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "toggle_visible": "ctrl+alt+h",
         "opacity_up": "ctrl+alt+up",
         "opacity_down": "ctrl+alt+down",
+        # Ctrl+Alt+S / Ctrl+Alt+C 在本机都被占用，改用 X
+        "capture_toggle": "ctrl+alt+x",
     },
     "opacity": 92,
     "width": 380,

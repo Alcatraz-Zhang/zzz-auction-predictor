@@ -16,6 +16,20 @@
     -webkit-user-select: none;
     user-select: none;
   }
+  .hud.capture-visible {
+    border-color: rgba(239, 68, 68, 0.85);
+    box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.55), 0 10px 34px rgba(0, 0, 0, 0.55);
+  }
+  .hud.capture-visible .bar {
+    background: rgba(239, 68, 68, 0.16);
+  }
+  .cap-tip {
+    font-size: 9px; font-weight: 700; color: #fff;
+    background: #ef4444; border-radius: 3px; padding: 1px 5px;
+    display: none; flex: 0 0 auto; white-space: nowrap;
+  }
+  .hud.capture-visible .cap-tip { display: inline-block; }
+
   .hud {
     min-height: 100vh;
     display: flex;
@@ -119,8 +133,10 @@
     <span class="dot" id="dot"></span>
     <span class="venue" id="venue" title="点击切换场次">--</span>
     <span class="phase" id="phase">等待进入拍卖…</span>
+    <span class="cap-tip">截图可见</span>
     <span class="tools">
       <button class="tbtn" id="btnThrough" title="鼠标穿透">穿透</button>
+      <button class="tbtn" id="btnCapture" title="切换截图可见性">◉</button>
       <button class="tbtn" id="btnOpacity" title="调节透明度">◐</button>
       <button class="tbtn" id="btnHide" title="隐藏 HUD">—</button>
     </span>
@@ -308,6 +324,11 @@ document.getElementById("btnOpacity").addEventListener("click", async () => {
 document.getElementById("btnHide").addEventListener("click", async () => {
   if (hasApi()) window.pywebview.api.hide_hud();
 });
+document.getElementById("btnCapture").addEventListener("click", async () => {
+  if (!hasApi()) return;
+  const visible = await window.pywebview.api.toggle_capture();
+  setCaptureVisible(visible);
+});
 
 // 让原生窗口高度自动贴合内容（不同 DPI/字体下都不会被裁切）
 let fitted = false;
@@ -328,6 +349,15 @@ async function autoFit() {
   }
 }
 
+function setCaptureVisible(v) {
+  const hud = document.querySelector(".hud");
+  if (hud) hud.classList.toggle("capture-visible", !!v);
+  const btn = document.getElementById("btnCapture");
+  if (btn) btn.classList.toggle("on", !!v);
+}
+
+window.__hudSetCaptureVisible = setCaptureVisible;
+
 async function loadHotkeyTips() {
   try {
     const res = await fetch("/api/hud/config?t=" + Date.now(), { cache: "no-store" });
@@ -341,12 +371,14 @@ async function loadHotkeyTips() {
     if (map.opacity_up) document.getElementById("btnOpacity").title =
       "调节透明度 (" + pretty(map.opacity_up) + " / " + pretty(map.opacity_down) + ")";
     if (map.toggle_visible) document.getElementById("btnHide").title = "隐藏 HUD (" + pretty(map.toggle_visible) + ")";
+    if (map.capture_toggle) document.getElementById("btnCapture").title = "切换截图可见性 (" + pretty(map.capture_toggle) + ")";
   } catch (e) {}
 }
 
 window.addEventListener("pywebviewready", () => {
   if (!hasApi()) return;
   document.getElementById("btnThrough").classList.add("on");
+  window.pywebview.api.get_capture_state().then(setCaptureVisible).catch(() => {});
   setTimeout(autoFit, 350);
   setTimeout(() => { fitted = false; autoFit(); }, 1400);
 });

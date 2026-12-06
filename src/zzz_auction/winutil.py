@@ -182,14 +182,24 @@ def strip_caption(hwnd: int) -> None:
     )
 
 
-def set_capture_excluded(hwnd: int) -> bool:
-    """让本窗口对屏幕截图 API 不可见 —— 关键一步！
+def set_capture_excluded(hwnd: int, excluded: bool = True) -> bool:
+    """开关「对屏幕截图 API 不可见」—— 关键一步！
 
-    否则 mss 截屏会把悬浮窗自己也截进去，盘面识别直接被自己的 HUD 污染。
+    默认排除（excluded=True）：否则 mss 截屏会把悬浮窗自己也截进去，
+    盘面识别直接被自己的 HUD 污染。
+
+    关掉排除（excluded=False）：窗口会重新出现在截图里，方便录屏/截图分享。
+
     Win10 2004+ 支持 WDA_EXCLUDEFROMCAPTURE；老系统退化为 WDA_MONITOR。
+    返回是否设置成功（WDA_MONITOR 在部分系统上会表现为「黑块」而不是完全透明）。
     """
     if not IS_WINDOWS or not hwnd:
         return False
+    if not excluded:
+        try:
+            return bool(_user32.SetWindowDisplayAffinity(hwnd, WDA_NONE))
+        except Exception:
+            return False
     try:
         if _user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE):
             return True

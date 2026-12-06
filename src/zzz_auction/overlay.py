@@ -28,6 +28,7 @@ class HudController:
         self.hwnd: Optional[int] = None
         self.opacity_index = self._nearest_step(int(self.cfg.get("opacity", 92)))
         self.click_through = True
+        self.capture_excluded = True   # True = 对截屏不可见（默认，保护盘面识别）
         self._visible = True
         self._hotkeys: Optional[winutil.HotkeyListener] = None
         self._window = None
@@ -55,7 +56,7 @@ class HudController:
         winutil.set_tool_window(self.hwnd, True)
         winutil.set_opacity(self.hwnd, self.opacity)
         winutil.set_click_through(self.hwnd, self.click_through)
-        winutil.set_capture_excluded(self.hwnd)
+        winutil.set_capture_excluded(self.hwnd, self.capture_excluded)
 
     # ---------- 生命周期 ----------
     def attach(self, window) -> None:
@@ -95,6 +96,7 @@ class HudController:
             "toggle_visible": self.toggle_visible,
             "opacity_up": self.opacity_up,
             "opacity_down": self.opacity_down,
+            "capture_toggle": self.toggle_capture,
         }
         bindings = []
         for name, cb in actions.items():
@@ -165,6 +167,37 @@ class HudController:
             winutil.set_click_through(self.hwnd, self.click_through)
         return self.click_through
 
+    def toggle_capture(self) -> bool:
+        """切换「能否被截图/录屏拍到」。返回切换后的状态（True = 现在能被拍到）。"""
+        self.capture_excluded = not self.capture_excluded
+        if self.hwnd:
+            ok = winutil.set_capture_excluded(self.hwnd, self.capture_excluded)
+            if not ok:
+                # 设置失败就回滚，避免界面状态和实际不一致
+                self.capture_excluded = not self.capture_excluded
+        self._push_capture_state()
+        return not self.capture_excluded
+
+    @property
+    def capture_visible(self) -> bool:
+        return not self.capture_excluded
+
+    def _push_capture_state(self) -> None:
+        """把状态推给 HUD 页面，让边框和角标跟着变。"""
+        if self._window is None:
+            return
+        try:
+            self._window.evaluate_js(
+                "window.__hudSetCaptureVisible && window.__hudSetCaptureVisible(%s)"
+                % ("true" if self.capture_visible else "false")
+            )
+        except Exception:
+            pass
+
+    def get_capture_state(self) -> bool:
+        """页面加载时查询：当前是否处于「可被截图」状态。"""
+        return self.capture_visible
+
     def cycle_opacity(self) -> int:
         self.opacity_index = (self.opacity_index + 1) % len(OPACITY_STEPS)
         if self.hwnd:
@@ -199,7 +232,7 @@ class HudController:
                 self._window.show()
                 if self.hwnd:
                     winutil.set_topmost(self.hwnd, True)
-                    winutil.set_capture_excluded(self.hwnd)
+                    winutil.set_capture_excluded(self.hwnd, self.capture_excluded)
             else:
                 self._window.hide()
         except Exception:
