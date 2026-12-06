@@ -68,6 +68,8 @@ class StatRow(BaseModel):
     total_value: Optional[int] = None
     avg_value: Optional[float] = None
     total_cells: Optional[int] = None
+    total_value_tolerance: float = 0.0
+    avg_value_tolerance: float = 1.0
 
 
 class AggregateClues(BaseModel):

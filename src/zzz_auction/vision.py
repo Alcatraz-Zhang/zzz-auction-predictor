@@ -105,6 +105,15 @@ def _parse_value(s: str) -> Optional[int]:
     return int(round(num))
 
 
+def _display_tolerance(text: str, default: float) -> float:
+    """Allow one last displayed unit for either rounding or truncation."""
+    match = re.search(r"(\d+)(?:\.(\d+))?\s*([kKmM万])", text.replace(",", ""))
+    if not match:
+        return default
+    scale = {"K": 1000, "M": 1000000, "万": 10000}[match[3].upper()]
+    return scale / 10 ** len(match[2] or "")
+
+
 class BoardVisionParser:
     def __init__(
         self,
@@ -124,6 +133,9 @@ class BoardVisionParser:
         # Load extracted item sprite templates (from encyclopedia video) if available
         self.sprites: List[dict] = []
         self._load_sprites(sprites_dir, sprites_index)
+        # Lightweight pixel cache for ref-estimate ROI so unchanged ref numbers skip OCR
+        self._last_ref_patch: Optional[np.ndarray] = None
+        self._last_ref_vals: Tuple[Optional[int], Optional[int]] = (None, None)
 
     def _load_sprites(self, sprites_dir: Path, sprites_index: Path) -> None:
         if not sprites_index.exists():
@@ -139,17 +151,24 @@ class BoardVisionParser:
             img = _imread_unicode(p, cv2.IMREAD_COLOR)
             if img is None:
                 continue
-            # Precompute 32x32 BGR feature vector excluding bottom-right 10x10 quality badge
+            # Precompute 32x32 BGR and grayscale structure vectors excluding bottom-right 10x10 quality badge
             s32 = cv2.resize(img, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+            g32 = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            g32 = cv2.resize(g32, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
             mask = np.ones((32, 32), dtype=bool)
             mask[21:, 21:] = False
             vec = s32[mask].reshape(-1)
             vec = vec - vec.mean()
             norm = float(np.linalg.norm(vec))
-            if norm > 1e-6:
+            gvec = g32[mask].reshape(-1)
+            gvec = gvec - gvec.mean()
+            gnorm = float(np.linalg.norm(gvec))
+            if norm > 1e-6 and gnorm > 1e-6:
                 vec /= norm
+                gvec /= gnorm
                 rec_copy = dict(rec)
                 rec_copy["vec"] = vec
+                rec_copy["gvec"] = gvec
                 self.sprites.append(rec_copy)
 
     def _match_full_sprite(
@@ -176,27 +195,48 @@ class BoardVisionParser:
         if sq.size == 0:
             return None
         s32 = cv2.resize(sq, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+        g32 = cv2.resize(cv2.cvtColor(sq, cv2.COLOR_BGR2GRAY), (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
         mask = np.ones((32, 32), dtype=bool)
         mask[21:, 21:] = False
         vec = s32[mask].reshape(-1)
         vec = vec - vec.mean()
         norm = float(np.linalg.norm(vec))
-        if norm < 1e-6:
+        gvec = g32[mask].reshape(-1)
+        gvec = gvec - gvec.mean()
+        gnorm = float(np.linalg.norm(gvec))
+        if norm < 1e-6 or gnorm < 1e-6:
             return None
         vec /= norm
+        gvec /= gnorm
 
         best_rec = None
-        best_score = 0.0
+        best_bgr = -1.0
+        best_gray = -1.0
+        second_bgr = -1.0
         for rec in self.sprites:
             if rec["rows"] != rows or rec["cols"] != cols:
                 continue
             if quality is not None and rec["quality"] != quality:
                 continue
-            sc = float(np.dot(vec, rec["vec"]))
-            if sc > best_score:
-                best_score = sc
+            sc_bgr = float(np.dot(vec, rec["vec"]))
+            sc_gray = float(np.dot(gvec, rec["gvec"]))
+            if sc_bgr > best_bgr:
+                second_bgr = best_bgr
+                best_bgr = sc_bgr
+                best_gray = sc_gray
                 best_rec = rec
-        return best_rec if best_score >= 0.58 else None
+            elif sc_bgr > second_bgr:
+                second_bgr = sc_bgr
+
+        # Require strong color + grayscale structure match AND clear margin over runner-up
+        # (prevents false matches caused purely by sharing the same red/gold quality background)
+        if best_rec is None:
+            return None
+        if best_bgr < 0.76 or best_gray < 0.72:
+            return None
+        if second_bgr > 0 and (best_bgr - second_bgr) < 0.06:
+            return None
+        return best_rec
 
     def _classify_cell_color(self, hsv_720: np.ndarray, r: int, c: int) -> Tuple[str, Optional[int]]:
         """Classify cell (r, c) into ('empty'|'grey'|'q', quality_or_None)."""
@@ -239,12 +279,12 @@ class BoardVisionParser:
         bot_v = hsv_720[y1 - 3 : y1, x0 + 6 : x1 - 6, 2].max(axis=0).astype(np.float32)
         left_v = hsv_720[y0 + 6 : y1 - 6, x0 + 1 : x0 + 4, 2].max(axis=1).astype(np.float32)
         right_v = hsv_720[y0 + 6 : y1 - 6, x1 - 3 : x1, 2].max(axis=1).astype(np.float32)
-        # Solid borders have uniform brightness along the edge (low std);
-        # dashed borders oscillate sharply between bright dash and dark gap (high std).
+        # Solid borders have uniform brightness along the edge (low std <= 13);
+        # dashed borders oscillate between dash and gap (C-tier green ~22-28, others ~35-42).
         stds = [float(arr.std()) for arr in (top_v, bot_v, left_v, right_v) if arr.size > 4]
         if not stds:
             return False
-        return float(np.median(stds)) > 26.0
+        return float(np.median(stds)) > 18.5
 
     def _has_separating_trench(
         self, hsv_720: np.ndarray, r1: int, c1: int, r2: int, c2: int, same_color: bool = True
@@ -444,18 +484,18 @@ class BoardVisionParser:
         return items
 
     def _ocr_roi(self, frame_bgr: np.ndarray, x0: int, y0: int, x1: int, y1: int):
-        crop = _crop_scaled(frame_bgr, x0, y0, x1, y1)
+        # Run OCR on 720p normalized crop (2.25x fewer pixels than 1080p, ~2x faster with 0.98+ accuracy)
+        f720 = _to_720p(frame_bgr)
+        crop = f720[max(0, y0) : min(REF_H, y1), max(0, x0) : min(REF_W, x1)]
         res, _ = self.ocr(crop)
         if not res:
             return []
-        h, w = frame_bgr.shape[:2]
-        sx, sy = REF_W / w, REF_H / h
         out = []
         for box, txt, score in res:
             if score < 0.55:
                 continue
-            bx = x0 + (min(p[0] for p in box) + max(p[0] for p in box)) * 0.5 * sx
-            by = y0 + (min(p[1] for p in box) + max(p[1] for p in box)) * 0.5 * sy
+            bx = x0 + (min(p[0] for p in box) + max(p[0] for p in box)) * 0.5
+            by = y0 + (min(p[1] for p in box) + max(p[1] for p in box)) * 0.5
             out.append((bx, by, txt.strip(), float(score)))
         return out
 
@@ -508,33 +548,44 @@ class BoardVisionParser:
         # Check if clue modal is open (记录 / 表格 at top right)
         is_clue_modal = ("记录" in top_text and "表格" in top_text)
 
-        # Read reference estimate (always visible when in auction!)
-        ref_items = self._ocr_roi(frame_bgr, 250, 70, 650, 160)
-        ref_text = " ".join(t for _, _, t, _ in ref_items)
-        ref_min: Optional[int] = None
-        ref_max: Optional[int] = None
-        if "参考估值" in ref_text or "~" in ref_text or "～" in ref_text:
-            val_tokens = sorted(
-                [
-                    (bx, t)
-                    for bx, by, t, _ in ref_items
-                    if by > 108 and len(re.sub(r"[^\d]", "", t)) >= 3
-                ],
-                key=lambda x: x[0],
-            )
-            if len(val_tokens) == 1:
-                m_ref = re.search(r"([\d,]+)\s*[~～\-—]\s*([\d,]+)", val_tokens[0][1])
-                if m_ref:
-                    ref_min = _parse_int(m_ref.group(1))
-                    ref_max = _parse_int(m_ref.group(2))
-            elif len(val_tokens) >= 2:
-                # RapidOCR can split as ("2,510,150", "0~8,737,650") OR ("1,432,311 ~ 8", "8,984,350")
-                left_part = re.split(r"[~～\-—]", val_tokens[0][1])[0]
-                right_part = re.split(r"[~～\-—]", val_tokens[-1][1])[-1]
-                ref_min = _parse_int(left_part)
-                ref_max = _parse_int(right_part)
-                if ref_min is not None and ref_max is not None and ref_min > ref_max:
-                    ref_min = None
+        # Read reference estimate (with pixel-diff cache so unchanged numbers skip OCR!)
+        f720 = _to_720p(frame_bgr)
+        ref_patch = f720[108:144, 300:600]
+        if (
+            self._last_ref_patch is not None
+            and self._last_ref_vals[0] is not None
+            and float(np.abs(ref_patch.astype(np.float32) - self._last_ref_patch).mean()) < 1.5
+        ):
+            ref_min, ref_max = self._last_ref_vals
+        else:
+            ref_items = self._ocr_roi(f720, 250, 70, 650, 160)
+            ref_text = " ".join(t for _, _, t, _ in ref_items)
+            ref_min = None
+            ref_max = None
+            if "参考估值" in ref_text or "~" in ref_text or "～" in ref_text:
+                val_tokens = sorted(
+                    [
+                        (bx, t)
+                        for bx, by, t, _ in ref_items
+                        if by > 108 and len(re.sub(r"[^\d]", "", t)) >= 3
+                    ],
+                    key=lambda x: x[0],
+                )
+                if len(val_tokens) == 1:
+                    m_ref = re.search(r"([\d,]+)\s*[~～\-—]\s*([\d,]+)", val_tokens[0][1])
+                    if m_ref:
+                        ref_min = _parse_int(m_ref.group(1))
+                        ref_max = _parse_int(m_ref.group(2))
+                elif len(val_tokens) >= 2:
+                    left_part = re.split(r"[~～\-—]", val_tokens[0][1])[0]
+                    right_part = re.split(r"[~～\-—]", val_tokens[-1][1])[-1]
+                    ref_min = _parse_int(left_part)
+                    ref_max = _parse_int(right_part)
+                    if ref_min is not None and ref_max is not None and ref_min > ref_max:
+                        ref_min = None
+            if ref_min is not None:
+                self._last_ref_patch = ref_patch.astype(np.float32)
+                self._last_ref_vals = (ref_min, ref_max)
 
         if ref_min is None and round_num == 0 and not phase:
             if check_debrief:
@@ -578,13 +629,47 @@ class BoardVisionParser:
             return min(valid, key=lambda v: abs(v - dot_count))
         return None
 
+    def _ocr_tight_int(
+        self, f720: np.ndarray, gray: np.ndarray, row_y: float, x0: int, x1: int
+    ) -> Optional[int]:
+        """Fallback recognition-only OCR for narrow single/double digits (e.g. '1', '0') missed by full-panel det."""
+        iy = int(round(row_y))
+        y0, y1 = max(0, iy - 14), min(REF_H, iy + 14)
+        sub = gray[y0:y1, x0:x1]
+        if sub.size == 0:
+            return None
+        ys, xs = np.where(sub > 110)
+        if len(xs) < 6:
+            return None
+        pad = 5
+        bx0 = max(0, int(xs.min()) - pad)
+        bx1 = min(sub.shape[1], int(xs.max()) + pad + 1)
+        by0 = max(0, int(ys.min()) - pad)
+        by1 = min(sub.shape[0], int(ys.max()) + pad + 1)
+        # Skip wide '???' glyphs (~50+ px wide) without invoking OCR
+        if (bx1 - bx0) >= 42:
+            return None
+        tight = f720[y0 + by0 : y0 + by1, x0 + bx0 : x0 + bx1]
+        if tight.size == 0:
+            return None
+        tight = cv2.resize(tight, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        res, _ = self.ocr(tight, use_det=False, use_cls=False, use_rec=True)
+        if not res:
+            return None
+        txt, score = str(res[0][0]).strip(), float(res[0][1])
+        if score >= 0.85 and txt.isdigit():
+            val = int(txt)
+            if 0 <= val <= 120:
+                return val
+        return None
+
     def parse_clue_table(self, frame_bgr: np.ndarray, clues: AggregateClues) -> None:
         """Parse the '已有线索 -> 表格' panel and merge into clues."""
         f720 = _to_720p(frame_bgr)
         gray = cv2.cvtColor(f720, cv2.COLOR_BGR2GRAY)
         hsv = cv2.cvtColor(f720, cv2.COLOR_BGR2HSV)
 
-        entries = self._ocr_roi(frame_bgr, 700, 155, 1210, 620)
+        entries = self._ocr_roi(frame_bgr, 700, 155, 1210, 650)
         if not entries:
             return
 
@@ -597,7 +682,7 @@ class BoardVisionParser:
                 rarity_y = by
             elif "类型" in txt:
                 type_y = by
-            elif "占格" in txt:
+            elif "占格" in txt and "总" not in txt:
                 size_y = by
 
         # Group OCR tokens into horizontal rows (within 18px in Y)
@@ -619,10 +704,13 @@ class BoardVisionParser:
             # Parse column values by X coordinate
             stat = StatRow()
             label_tok = None
+            has_count_tok = False
+            has_cells_tok = False
             for bx, by, txt, _ in row:
                 if bx < 760:
                     label_tok = txt
                 elif 760 <= bx < 860:
+                    has_count_tok = True
                     val = _parse_int(txt)
                     if val is not None and "?" not in txt and "？" not in txt:
                         stat.count = val
@@ -630,24 +718,44 @@ class BoardVisionParser:
                     val = _parse_value(txt)
                     if val is not None and (val == 0 or val >= 300) and "?" not in txt and "？" not in txt:
                         stat.total_value = val
+                        stat.total_value_tolerance = _display_tolerance(txt, 0)
                 elif 975 <= bx < 1095:
                     val = _parse_value(txt)
                     if val is not None and (val == 0 or val >= 300) and "?" not in txt and "？" not in txt:
                         stat.avg_value = float(val)
+                        stat.avg_value_tolerance = _display_tolerance(txt, 1)
                 elif bx >= 1095:
+                    has_cells_tok = True
                     val = _parse_int(txt)
                     if val is not None and "?" not in txt and "？" not in txt:
                         stat.total_cells = val
 
+            # Recover narrow single digits (e.g. '1', '0') skipped by RapidOCR's full-panel text detector
+            if stat.count is None and not has_count_tok:
+                stat.count = self._ocr_tight_int(f720, gray, row_y, 765, 835)
+            if stat.total_cells is None and not has_cells_tok:
+                stat.total_cells = self._ocr_tight_int(f720, gray, row_y, 1115, 1185)
+
+            if stat.total_value == 0 or stat.avg_value == 0:
+                if stat.count is None:
+                    stat.count = 0
+                if stat.total_cells is None:
+                    stat.total_cells = 0
+
             if stat.count is None and stat.total_value is None and stat.avg_value is None and stat.total_cells is None:
                 continue
 
-            # Determine which section this row belongs to (稀有度 / 类型 / 占格数)
+            # Determine which section this row belongs to (ALL / 稀有度 / 类型 / 占格数)
             sections = [
                 (y, name)
                 for y, name in ((rarity_y, "rarity"), (type_y, "type"), (size_y, "size"))
                 if y is not None and row_y > y
             ]
+            is_all_row = (label_tok is not None and "ALL" in label_tok.upper()) or (not sections and row_y >= 170)
+            if is_all_row:
+                if stat.count is not None and 1 <= stat.count <= 120:
+                    clues.total_items = stat.count
+                continue
             if not sections:
                 continue
             section = max(sections, key=lambda x: x[0])[1]
@@ -664,11 +772,15 @@ class BoardVisionParser:
                             break
                 if q_id is None:
                     # Fallback: sample HSV color of badge at x=730, y=row_y
+                    # Note: C-tier badge in clue table is silver-grey (bright ring, low saturation), not green!
                     iy = int(round(row_y))
                     patch = hsv[max(0, iy - 10) : min(REF_H, iy + 10), 715:745]
                     if patch.size > 0:
-                        sat_mask = patch[:, :, 1] > 80
-                        if sat_mask.any():
+                        bright_mask = patch[:, :, 2] > 105
+                        sat_mask = (patch[:, :, 1] > 80) & (patch[:, :, 2] > 70)
+                        if bright_mask.mean() > 0.08 and float(np.percentile(patch[:, :, 1][bright_mask], 90)) < 55:
+                            q_id = 1
+                        elif sat_mask.mean() > 0.05:
                             h_med = float(np.median(patch[:, :, 0][sat_mask]))
                             if h_med <= 14 or h_med >= 165:
                                 q_id = 5
@@ -678,7 +790,7 @@ class BoardVisionParser:
                                 q_id = 1
                             elif 95 <= h_med <= 124:
                                 q_id = 2
-                            elif 125 <= h_med <= 158:
+                            elif 125 <= h_med <= 164:
                                 q_id = 3
                 if q_id is not None:
                     cur = clues.by_quality.setdefault(q_id, StatRow())
@@ -728,8 +840,8 @@ class BoardVisionParser:
             cur.total_cells = int(m.group(2))
             self._add_raw(clues, m.group(0))
 
-        # 2. 所有[CBASZ]级藏品的总件数为N件
-        for m in re.finditer(r"所有([CBASZ])级藏品的总件数为(\d+)件", full_text):
+        # 2. 所有[CBASZ]级藏品的总件数/总数量为N件
+        for m in re.finditer(r"所有([CBASZ])级藏品的总(?:件数|数量)为(\d+)件", full_text):
             q = LABEL_TO_QUALITY[m.group(1)]
             cur = clues.by_quality.setdefault(q, StatRow())
             cur.count = int(m.group(2))
@@ -742,6 +854,7 @@ class BoardVisionParser:
             if val is not None:
                 cur = clues.by_quality.setdefault(q, StatRow())
                 cur.total_value = val
+                cur.total_value_tolerance = 0
                 self._add_raw(clues, m.group(0))
 
         # 4. 所有[CBASZ]级藏品的平均单价/平均单件价值为X
@@ -751,6 +864,7 @@ class BoardVisionParser:
             if val is not None:
                 cur = clues.by_quality.setdefault(q, StatRow())
                 cur.avg_value = float(val)
+                cur.avg_value_tolerance = 1
                 self._add_raw(clues, m.group(0))
 
         # 5. Category clues: XX类藏品...
@@ -761,6 +875,7 @@ class BoardVisionParser:
             if val is not None and val >= 300:
                 cur = clues.by_category.setdefault(cid, StatRow())
                 cur.avg_value = float(val)
+                cur.avg_value_tolerance = 1
                 self._add_raw(clues, m.group(0))
 
         for m in re.finditer(rf"({cat_pat})类藏品的总件数为(\d+)", full_text):
@@ -781,6 +896,7 @@ class BoardVisionParser:
             if val is not None:
                 cur = clues.by_category.setdefault(cid, StatRow())
                 cur.total_value = val
+                cur.total_value_tolerance = 0
                 self._add_raw(clues, m.group(0))
 
         # 6. 所有占格恰好为N格的藏品，其平均单价为X
@@ -790,6 +906,7 @@ class BoardVisionParser:
             if val is not None:
                 cur = clues.by_cell_size.setdefault(sz, StatRow())
                 cur.avg_value = float(val)
+                cur.avg_value_tolerance = 1
                 self._add_raw(clues, m.group(0))
 
         # 7. Total items in box
@@ -829,8 +946,10 @@ class BoardVisionParser:
             target.count = src.count
         if src.total_value is not None:
             target.total_value = src.total_value
+            target.total_value_tolerance = src.total_value_tolerance
         if src.avg_value is not None:
             target.avg_value = src.avg_value
+            target.avg_value_tolerance = src.avg_value_tolerance
         if src.total_cells is not None:
             target.total_cells = src.total_cells
 
@@ -855,6 +974,8 @@ class MatchStateTracker:
         self._last_revealed_count = 0
         self._last_thumb = None
         self.last_changed = True
+        self.parser._last_ref_patch = None
+        self.parser._last_ref_vals = (None, None)
 
     def _frame_changed(self, frame_bgr: np.ndarray) -> bool:
         # Compare downscaled ROI covering board + right panel (excluding top countdown timer y<75)

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Dict, Iterator, List, Optional, Tuple
+import random
+from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from .catalog import CollectibleCatalog
+from .combinations import FillPool, SmallGroup
 from .models import (
     AggregateClues,
     BoardItem,
@@ -15,190 +16,113 @@ from .models import (
     MatchState,
     PredictionResult,
     QUALITY_LABELS,
+    CATEGORY_NAMES,
 )
 
 BOARD_ROWS = 10
 BOARD_COLS = 12
 BOARD_CELLS = BOARD_ROWS * BOARD_COLS
+OBSERVED_MIN_CELLS = 90
+OBSERVED_MAX_CELLS = 118
 
 
 def _feasible_shapes_for_dashed(
     r: int,
     c: int,
-    solid_mask: np.ndarray,
+    occupied_mask: np.ndarray,
     all_shapes: List[Tuple[int, int]],
 ) -> List[Tuple[int, int]]:
-    """Return all (h, w) shapes that can cover (r, c) without overlapping solid_mask."""
+    """Return all (h, w) shapes anchored at top-left (r, c) without colliding with other items.
+
+    In ZZZ BidKing, a 1x1 dashed partial-reveal cell is ALWAYS the top-left corner of the item,
+    so the item must occupy [r : r + h, c : c + w] without overlapping any solid item or any
+    other dashed cell (which is the top-left corner of a different item).
+    """
     feasible: List[Tuple[int, int]] = []
     for h, w in all_shapes:
-        ok = False
-        r_start = max(0, r - h + 1)
-        r_end = min(r, BOARD_ROWS - h)
-        c_start = max(0, c - w + 1)
-        c_end = min(c, BOARD_COLS - w)
-        for rr in range(r_start, r_end + 1):
-            for cc in range(c_start, c_end + 1):
-                if not solid_mask[rr : rr + h, cc : cc + w].any():
-                    ok = True
-                    break
-            if ok:
-                break
-        if ok:
+        if r + h > BOARD_ROWS or c + w > BOARD_COLS:
+            continue
+        region = occupied_mask[r : r + h, c : c + w]
+        # Only (r, c) itself is allowed to be marked in occupied_mask
+        if int(region.sum()) <= (1 if occupied_mask[r, c] else 0):
             feasible.append((h, w))
     return feasible or [(1, 1)]
-
-
-@dataclass
-class _ItemPool:
-    items: List[Collectible]
-    cells: np.ndarray
-    probs: np.ndarray
-    mean_cells: float
-
-
-def _clued_total(
-    values: np.ndarray,
-    prior_values: np.ndarray,
-    quality_totals: Dict[int, float],
-    category_totals: Dict[int, float],
-    all_qualities_known: bool,
-    all_categories_known: bool,
-) -> float:
-    """Estimate the union of overlapping subtotals. Values exclude exact revealed items."""
-    if all_qualities_known:
-        return sum(quality_totals.values())
-    if all_categories_known:
-        return sum(category_totals.values())
-
-    # Reserve exact quality totals. Use each sampled row's category shares to
-    # estimate how much of a category clue is already included in that reserve.
-    remaining = values.copy()
-    reserved_by_category = np.zeros(values.shape[1])
-    total = sum(quality_totals.values())
-    for quality, target in quality_totals.items():
-        row = values[quality]
-        if not row.any():
-            # A positive OCR subtotal can belong to a group missed in this draw.
-            row = prior_values[quality]
-        if row.any():
-            reserved_by_category += row * (target / row.sum())
-        remaining[quality] = 0
-    for category, target in category_totals.items():
-        total += max(0.0, target - reserved_by_category[category])
-        remaining[:, category] = 0
-    return total + float(remaining.sum())
 
 
 class AuctionPredictor:
     def __init__(self, catalog: CollectibleCatalog, seed: Optional[int] = None) -> None:
         self.catalog = catalog
         self.rng = np.random.default_rng(seed)
+        self._py_rng = random.Random(seed)
 
-    def _pool(self, items: List[Collectible]) -> _ItemPool:
-        cells = np.array([it.occupied_cells for it in items], dtype=np.int32)
+    def _candidate_probs(self, items: List[Collectible]) -> np.ndarray:
         weights = np.array([self.catalog.item_weight(it) for it in items], dtype=np.float64)
-        if items:
-            total_weight = weights.sum()
-            weights = weights / total_weight if total_weight > 0 else np.full(len(items), 1 / len(items))
-        return _ItemPool(items, cells, weights, float(cells.mean()) if items else 0.0)
+        w_sum = weights.sum()
+        return weights / w_sum if w_sum > 0 else np.full(len(items), 1 / len(items))
 
     def _estimate_box_cell_bounds(
-        self, board_items: List[BoardItem], clues: AggregateClues
+        self, board_items: List[BoardItem], clues: AggregateClues,
+        required_end: int, notes: List[str],
     ) -> Tuple[int, int]:
-        """Estimate [min_total_cells, max_total_cells] using tight-packing rule."""
-        # User rule: 12x10 grid, tightly packed top-to-bottom, left-to-right,
-        # tail leaves at most ~2 rows empty => typically 96..120 cells.
-        min_cells = 96
-        max_cells = BOARD_CELLS
+        """Intersect the observed box range with evidence for its row-major end."""
+        # 总件数为 0 表示盲盒是空的：任何抽取都是错的，直接锁死 0 格。
+        # （约束分组的 target 来自 total_cells，若 rem_cells 不归零仍会抽出物品）
+        if clues.total_items == 0 and not board_items:
+            return 0, 0
 
-        # From furthest revealed item position
-        if board_items:
-            max_r = max(it.r1 for it in board_items)
-            max_c_at_max_r = max(it.c1 for it in board_items if it.r1 == max_r)
-            # Tightly packed row-major: everything before (max_r, max_c_at_max_r) is filled
-            # Be slightly conservative (-6) in case a tall item sticks down into max_r
-            packed_floor = max_r * BOARD_COLS + (max_c_at_max_r + 1) - 6
-            min_cells = max(min_cells, min(BOARD_CELLS, packed_floor))
-
-            revealed_solid = sum(it.cells for it in board_items if it.has_outline)
-            revealed_dashed = sum(1 for it in board_items if not it.has_outline)
-            min_cells = max(min_cells, min(BOARD_CELLS, revealed_solid + revealed_dashed))
-
-        # From sum of known quality/category total_cells clues
-        q_cell_sum = sum(
-            s.total_cells for s in clues.by_quality.values() if s.total_cells is not None
-        )
-        c_cell_sum = sum(
-            s.total_cells for s in clues.by_category.values() if s.total_cells is not None
-        )
-        min_cells = max(min_cells, min(BOARD_CELLS, q_cell_sum), min(BOARD_CELLS, c_cell_sum))
-        return min_cells, max_cells
-
-    def _sample_to_fill_cells(
-        self,
-        target_cells: int,
-        target_count: Optional[int],
-        pool: _ItemPool,
-        max_count: Optional[int],
-        spare_cells: Optional[int],
-    ) -> Iterator[Collectible]:
-        """Draw items within the cell and match-wide count budgets."""
-        if not pool.items:
-            return
-        remaining = target_cells
-        limit = target_cells if target_count is None else target_count
-        if max_count is not None:
-            limit = min(limit, max_count)
-        for k in range(limit):
-            # Leave at least one cell for every item still required elsewhere.
-            largest_fit = remaining if spare_cells is None else min(remaining, 1 + spare_cells)
-            fit = pool.cells <= largest_fit
-            if not fit.any():
-                break
-            if target_count is None:
-                weights = pool.probs * fit
-            else:
-                slots = limit - k
-                feasible = fit & (pool.cells <= remaining - (slots - 1))
-                if feasible.any():
-                    fit = feasible
-                if slots == 1 and remaining <= largest_fit and (pool.cells == remaining).any():
-                    fit = pool.cells == remaining
-                distance = np.abs(pool.cells - remaining / slots)
-                penalty = (distance + 0.5) ** 2 if slots == 1 else distance + 1.0
-                weights = pool.probs * fit / penalty
-            weight_sum = weights.sum()
-            if weight_sum <= 0:
-                weights = fit.astype(np.float64)
-                weight_sum = weights.sum()
-            idx = int(self.rng.choice(len(pool.items), p=weights / weight_sum))
-            item = pool.items[idx]
-            remaining -= item.occupied_cells
-            if spare_cells is not None:
-                spare_cells -= item.occupied_cells - 1
-            yield item
+        floor = required_end
+        exact = set()
+        for rows, labels in ((clues.by_quality, QUALITY_LABELS), (clues.by_category, CATEGORY_NAMES)):
+            cells = [rows[k].total_cells for k in labels if k in rows and rows[k].total_cells is not None]
+            floor = max(floor, sum(cells))
+            if len(cells) == len(labels):
+                exact.add(sum(cells))
+        floor = max(floor, sum(it.cells if it.has_outline else 1 for it in board_items))
+        if len(exact) == 1:
+            total = next(iter(exact))
+            if floor <= total <= BOARD_CELLS:
+                if not OBSERVED_MIN_CELLS <= total <= OBSERVED_MAX_CELLS:
+                    notes.append(f"完整占格线索合计 {total} 格，超出实测范围 90～118 格")
+                return total, total
+        if exact:
+            notes.append("完整占格线索与其他线索或盘面冲突，请核对识别结果")
+        if floor > OBSERVED_MAX_CELLS:
+            notes.append(f"盘面或线索要求至少 {floor} 格，超出实测范围 90～118 格，请核对")
+            return min(floor, BOARD_CELLS), BOARD_CELLS
+        upper = OBSERVED_MAX_CELLS
+        # 已知总件数时，格数不可能超过「件数 × 单件最大 12 格」
+        if clues.total_items is not None:
+            upper = min(upper, max(0, clues.total_items * BOARD_ROWS))
+        if upper < floor:
+            upper = floor
+        return max(min(OBSERVED_MIN_CELLS, upper), floor), upper
 
     def predict(self, state: MatchState, n_sim: int = 2000) -> PredictionResult:
+        return self._predict(state, n_sim, use_combinations=True)
+
+    def _predict(self, state: MatchState, n_sim: int, use_combinations: bool) -> PredictionResult:
         notes: List[str] = []
         clues = state.clues
         board_items = state.board_items
 
-        # 1. Build solid occupancy mask
-        solid_mask = np.zeros((BOARD_ROWS, BOARD_COLS), dtype=bool)
+        # 1. Build occupancy mask (solid items + all dashed top-left anchors)
+        occupied_mask = np.zeros((BOARD_ROWS, BOARD_COLS), dtype=bool)
         for bi in board_items:
             if bi.has_outline:
-                solid_mask[bi.r0 : bi.r1 + 1, bi.c0 : bi.c1 + 1] = True
+                occupied_mask[bi.r0 : bi.r1 + 1, bi.c0 : bi.c1 + 1] = True
+            else:
+                occupied_mask[bi.r0, bi.c0] = True
 
         all_shapes = self.catalog.all_shapes
 
         # 2. Resolve candidates for each revealed board item
         item_candidates: List[List[Collectible]] = []
         item_probs: List[np.ndarray] = []
+        candidate_ends: List[np.ndarray] = []
         item_estimates: List[ItemEstimate] = []
 
         known_min_sum = 0
         known_max_sum = 0
-        known_mean_sum = 0.0
 
         # Determine excluded qualities (highest_quality cap, zero-count/zero-cell/zero-value clues,
         # OR already-exhausted qualities where revealed items already meet the total count/cells!)
@@ -227,6 +151,35 @@ class AuctionPredictor:
             ex_labels = "/".join(QUALITY_LABELS[q] for q in sorted(excluded_quals_for_grey_and_unk))
             notes.append(f"已对灰色未知品质物品及未显露区域剪枝排除: {ex_labels}级")
 
+        groups = {}
+        for attr, rows, labels in (("quality", clues.by_quality, QUALITY_LABELS),
+                                   ("category_id", clues.by_category, CATEGORY_NAMES)):
+            for key, row in rows.items():
+                visible = [it for it in board_items if getattr(it, attr) == key]
+                if row.count is not None and len(visible) > row.count:
+                    notes.append(f"{labels[key]}盘面已识别 {len(visible)} 件，超过线索的 {row.count} 件")
+                visible_cells = sum(it.cells if it.has_outline else 1 for it in visible)
+                if row.total_cells is not None and visible_cells > row.total_cells:
+                    notes.append(f"{labels[key]}盘面至少占 {visible_cells} 格，超过线索的 {row.total_cells} 格")
+                if not use_combinations or row.count not in (1, 2):
+                    continue
+                if row.total_cells is None and row.total_value is None and row.avg_value is None:
+                    continue
+                pool = [it for it in self.catalog.items if getattr(it, attr) == key]
+                group = SmallGroup(pool, row, self.catalog)
+                if group.support:
+                    groups[attr, key] = group
+                    notes.append(f"{labels[key]}线索有 {len(group.completions[()])} 种藏品组合")
+                else:
+                    notes.append(f"{labels[key]}线索在图鉴中无匹配组合，已按近似线索处理")
+
+        def supported(it):
+            for attr, key in (("quality", it.quality), ("category_id", it.category_id)):
+                group = groups.get((attr, key))
+                if group is not None and it.item_id not in group.support:
+                    return False
+            return True
+
         for bi in board_items:
             if bi.exact_item_id is not None and bi.exact_item_id in self.catalog.by_id:
                 cands = [self.catalog.by_id[bi.exact_item_id]]
@@ -244,7 +197,7 @@ class AuctionPredictor:
                 if not cands:
                     cands = self.catalog.filter_candidates(shape=(bi.rows, bi.cols))
             else:
-                feasible = _feasible_shapes_for_dashed(bi.r0, bi.c0, solid_mask, all_shapes)
+                feasible = _feasible_shapes_for_dashed(bi.r0, bi.c0, occupied_mask, all_shapes)
                 cands = self.catalog.filter_candidates(
                     quality=bi.quality,
                     category_id=bi.category_id,
@@ -270,9 +223,36 @@ class AuctionPredictor:
                 if filtered:
                     cands = filtered
 
-            probs = self._pool(cands).probs
-            vals = np.array([it.value for it in cands])
+            if groups:
+                narrowed = [it for it in cands if supported(it)]
+                if narrowed:
+                    cands = narrowed
+
+            if bi.has_outline:
+                ends = np.full(len(cands), bi.r1 * BOARD_COLS + bi.c1 + 1)
+            else:
+                fitting = [it for it in cands if bi.r0 + it.rows <= BOARD_ROWS
+                           and bi.c0 + it.cols <= BOARD_COLS]
+                if not fitting:
+                    fitting = self.catalog.filter_candidates(allowed_shapes=_feasible_shapes_for_dashed(
+                        bi.r0, bi.c0, occupied_mask, all_shapes))
+                    notes.append("虚线格的识别信息与边界冲突，已按可放入的尺寸估计")
+                cands = fitting
+                ends = np.array([(bi.r0 + it.rows - 1) * BOARD_COLS + bi.c0 + it.cols for it in cands])
             item_candidates.append(cands)
+            candidate_ends.append(ends)
+
+        required_end = max((int(ends.min()) for ends in candidate_ends), default=0)
+        min_box_cells, max_box_cells = self._estimate_box_cell_bounds(board_items, clues, required_end, notes)
+        notes.append(f"本局有效占格范围：{min_box_cells}～{max_box_cells} 格")
+        for k, (bi, cands, ends) in enumerate(zip(board_items, item_candidates, candidate_ends)):
+            order = np.argsort(ends, kind="stable")
+            order = order[ends[order] <= max_box_cells]
+            cands = [cands[i] for i in order]
+            item_candidates[k] = cands
+            candidate_ends[k] = ends[order]
+            vals = np.array([it.value for it in cands])
+            probs = self._candidate_probs(cands)
             item_probs.append(probs)
 
             c_min = int(vals.min())
@@ -280,7 +260,6 @@ class AuctionPredictor:
             c_mean = float(np.dot(vals, probs))
             known_min_sum += c_min
             known_max_sum += c_max
-            known_mean_sum += c_mean
 
             item_estimates.append(
                 ItemEstimate(
@@ -313,7 +292,6 @@ class AuctionPredictor:
                     )
 
         # 3. Prepare pools for constrained unknown simulation
-        min_box_cells, max_box_cells = self._estimate_box_cell_bounds(board_items, clues)
 
         constrained_quals = {
             q
@@ -326,56 +304,46 @@ class AuctionPredictor:
             if st.total_cells is not None or st.count is not None
         }
 
-        excluded_cats_for_unk.update(
-            cid for cid, st in clues.by_category.items()
-            if st.count == 0 or st.total_cells == 0 or st.total_value == 0
-        )
-        eligible = [
+        # Small groups are completed before the ordinary quality/category passes.
+        unknown_pool = [
             it for it in self.catalog.items
             if it.quality not in excluded_quals_for_grey_and_unk
             and it.category_id not in excluded_cats_for_unk
+            and ("quality", it.quality) not in groups
+            and ("category_id", it.category_id) not in groups
         ]
-        quality_pools = {
-            q: self._pool([it for it in eligible if it.quality == q])
-            for q in constrained_quals
-        }
-        after_quality = [it for it in eligible if it.quality not in constrained_quals]
-        category_pools = {
-            cid: self._pool([it for it in after_quality if it.category_id == cid])
-            for cid in constrained_cats
-        }
-        free = self._pool([it for it in after_quality if it.category_id not in constrained_cats])
+        q_pools = {q: [it for it in unknown_pool if it.quality == q] for q in QUALITY_LABELS}
+        c_pools = {cid: [it for it in unknown_pool if it.category_id == cid
+                         and it.quality not in constrained_quals] for cid in CATEGORY_NAMES}
+        free_pool = [it for it in unknown_pool if it.quality not in constrained_quals
+                     and it.category_id not in constrained_cats]
 
-        # Remove deterministic revealed values from both sets of clues before
-        # estimating the overlap. Their quality/category attribution is exact.
-        fixed_values = np.zeros((6, 7))
-        for candidates in item_candidates:
-            if len(candidates) == 1:
-                item = candidates[0]
-                fixed_values[item.quality, item.category_id] += item.value
-        fixed_total = fixed_values.sum()
-        quality_totals = {
-            q: max(0.0, row.total_value - fixed_values[q].sum())
-            for q, row in clues.by_quality.items() if row.total_value is not None
-        }
-        category_totals = {
-            cid: max(0.0, row.total_value - fixed_values[:, cid].sum())
-            for cid, row in clues.by_category.items() if row.total_value is not None
-        }
-        possible_items = {it.item_id: it for it in eligible}
-        for candidates in item_candidates:
-            if len(candidates) > 1:
-                possible_items.update((it.item_id, it) for it in candidates)
-        all_qualities_known = bool(quality_totals) and all(
-            it.quality in quality_totals for it in possible_items.values()
-        )
-        all_categories_known = bool(category_totals) and all(
-            it.category_id in category_totals for it in possible_items.values()
-        )
-        prior_values = np.zeros_like(fixed_values)
-        if quality_totals and category_totals:
-            for it in possible_items.values():
-                prior_values[it.quality, it.category_id] += it.value * self.catalog.item_weight(it)
+        q_pool_arrs = {q: FillPool(lst, self.catalog, BOARD_CELLS) for q, lst in q_pools.items()}
+        c_pool_arrs = {cid: FillPool(lst, self.catalog, BOARD_CELLS) for cid, lst in c_pools.items()}
+        free_pool_arr = FillPool(free_pool, self.catalog, BOARD_CELLS)
+
+        # Vectorized target box cell sampling
+        if min_box_cells < max_box_cells:
+            mode_c = min(max_box_cells, max(min_box_cells, 110))
+            target_boxes = np.rint(
+                self.rng.triangular(min_box_cells, mode_c, max_box_cells, size=n_sim)
+            ).astype(np.int32)
+        else:
+            target_boxes = np.full(n_sim, max_box_cells, dtype=np.int32)
+
+        # Ends are sorted. Each prefix length admits a prefix of each candidate list.
+        sampled_known_indices = []
+        for ends, probs in zip(candidate_ends, item_probs):
+            if len(ends) == 1:
+                sampled_known_indices.append(np.zeros(n_sim, dtype=np.int32))
+                continue
+            allowed = np.searchsorted(ends, target_boxes, side="right")
+            cdf = np.cumsum(probs)
+            mass = cdf[allowed - 1]
+            u = self.rng.random(n_sim)
+            indices = np.searchsorted(cdf, u * mass, side="right")
+            # A venue prior can assign zero weight to every fitting candidate.
+            sampled_known_indices.append(np.where(mass > 0, indices, (u * allowed).astype(int)))
 
         # 4. Run Monte Carlo simulations
         sim_totals = np.zeros(n_sim, dtype=np.float64)
@@ -385,91 +353,164 @@ class AuctionPredictor:
         sim_box_cells = np.zeros(n_sim, dtype=np.float64)
         sim_unk_cells = np.zeros(n_sim, dtype=np.float64)
 
+        valid_combos = np.ones(n_sim, dtype=bool)
+        valid_counts = np.ones(n_sim, dtype=bool)
+        completion_cache = {}
+        # The most selective group is drawn first. Later groups debit shared items.
+        group_order = sorted(groups, key=lambda key: len(groups[key].completions[()]))
+        # Substitute disjoint totals only. An intersecting subtotal supplies a
+        # likelihood instead of adding a second correction to the same items.
+        quality_totals = {q for q, row in clues.by_quality.items() if row.total_value is not None}
+        category_totals = {c for c, row in clues.by_category.items() if row.total_value is not None}
+        prefer_quality = len(quality_totals) / len(QUALITY_LABELS) >= len(category_totals) / len(CATEGORY_NAMES)
+        shared = [it for it in self.catalog.items if it.quality in quality_totals
+                  and it.category_id in category_totals and supported(it)]
+        soft_qualities = set() if prefer_quality else {it.quality for it in shared}
+        soft_categories = {it.category_id for it in shared} if prefer_quality else set()
+        complete_partition = (len(quality_totals) == len(QUALITY_LABELS) or
+                              len(category_totals) == len(CATEGORY_NAMES))
+
         for s in range(n_sim):
-            # Sample target total occupied cells in [min_box_cells, max_box_cells]
-            if min_box_cells < max_box_cells:
-                mode_c = min(max_box_cells, max(min_box_cells, 110))
-                target_box = int(round(self.rng.triangular(min_box_cells, mode_c, max_box_cells)))
-            else:
-                target_box = max_box_cells
-            # Each sampled item contributes to both partitions and consumes
-            # the same box-wide item/cell budget, regardless of its source.
-            group_values = np.zeros((6, 7))
-            q_cnt = [0] * 6
-            q_cel = [0] * 6
-            c_cnt = [0] * 7
-            c_cel = [0] * 7
+            target_box = int(target_boxes[s])
+            sim_box_cells[s] = target_box
+
+            # Gather pre-sampled revealed items
+            k_val = 0.0
+            k_cells = 0
+            q_val: Dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0}
+            q_cnt: Dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
+            q_cel: Dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0}
+            c_val: Dict[int, float] = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0, 5: 0.0, 6: 0.0}
+            c_cnt: Dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0}
+            c_cel: Dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0}
             size_vals: Dict[int, List[float]] = {}
-            used_count = 0
-            used_cells = 0
-            sampled_value = 0
 
-            def record(item: Collectible) -> None:
-                nonlocal used_count, used_cells, sampled_value
-                q, cid, cells = item.quality, item.category_id, item.occupied_cells
-                group_values[q, cid] += item.value
-                q_cnt[q] += 1
-                q_cel[q] += cells
-                c_cnt[cid] += 1
-                c_cel[cid] += cells
-                size_vals.setdefault(cells, []).append(item.value)
-                used_count += 1
-                used_cells += cells
-                sampled_value += item.value
+            drawn = [cands[int(indices[s])] for cands, indices in zip(item_candidates, sampled_known_indices)]
+            def record(it):
+                q_val[it.quality] += it.value
+                q_cnt[it.quality] += 1
+                q_cel[it.quality] += it.occupied_cells
+                c_val[it.category_id] += it.value
+                c_cnt[it.category_id] += 1
+                c_cel[it.category_id] += it.occupied_cells
+                size_vals.setdefault(it.occupied_cells, []).append(it.value)
 
-            for candidates, probs in zip(item_candidates, item_probs):
-                idx = int(self.rng.choice(len(candidates), p=probs))
-                record(candidates[idx])
-            revealed_value, revealed_size = sampled_value, used_cells
-            k_val = max(revealed_value, clues.ref_min or 0)
-            if clues.total_items is not None:
-                minimum_cells = used_cells + max(0, clues.total_items - used_count)
-                target_box = max(target_box, min(BOARD_CELLS, minimum_cells))
+            for it in drawn:
+                k_val += it.value
+                k_cells += it.occupied_cells
+                record(it)
 
-            def fill(pool: _ItemPool, cells: int, count: Optional[int]) -> None:
-                slots = None if clues.total_items is None else max(0, clues.total_items - used_count)
-                budget = min(cells, target_box - used_cells)
-                spare_cells = None if slots is None else max(0, target_box - used_cells - slots)
-                for item in self._sample_to_fill_cells(budget, count, pool, slots, spare_cells):
-                    record(item)
+            sampled_known_value = k_val
+            # If in-game ref_min > k_val (e.g. a full-info high-value item wasn't exact-matched), floor k_val
+            if clues.ref_min is not None and k_val < clues.ref_min:
+                k_val = float(clues.ref_min)
 
-            # Satisfy grouped clues first. Category deficits already reflect
-            # the items drawn to satisfy quality clues.
-            for groups, pools, stats, counts, occupied in (
-                (constrained_quals, quality_pools, clues.by_quality, q_cnt, q_cel),
-                (constrained_cats, category_pools, clues.by_category, c_cnt, c_cel),
+            rem_cells = max(0, target_box - k_cells)
+            sim_unk_cells[s] = rem_cells
+            u_val = 0.0
+
+            completed = set()
+            for key in group_order:
+                attr, value = key
+                seen = tuple(sorted(it.item_id for it in drawn if getattr(it, attr) == value))
+                cache_key = (key, seen)
+                if cache_key not in completion_cache:
+                    options, cumulative = [], []
+                    mass = 0.0
+                    for combo, weight in groups[key].completions.get(seen, ()):
+                        if any(it.quality in excluded_quals_for_grey_and_unk
+                               or it.category_id in excluded_cats_for_unk
+                               or ("quality", it.quality) in completed
+                               or ("category_id", it.category_id) in completed
+                               or not supported(it) for it in combo):
+                            continue
+                        options.append(combo)
+                        mass += weight
+                        cumulative.append(mass)
+                    completion_cache[cache_key] = options, cumulative
+                options, cumulative = completion_cache[cache_key]
+                if not options:
+                    valid_combos[s] = False
+                    break
+                if cumulative[-1]:
+                    chosen = self._py_rng.choices(options, cum_weights=cumulative)[0]
+                else:
+                    chosen = self._py_rng.choice(options)
+                for it in chosen:
+                    drawn.append(it)
+                    record(it)
+                    u_val += it.value
+                    rem_cells -= it.occupied_cells
+                completed.add(key)
+            if not valid_combos[s] or rem_cells < 0:
+                valid_combos[s] = False
+                continue
+
+            # Every item updates both marginals, including free draws.
+            for constrained, rows, counts, cells, pools in (
+                (constrained_quals, clues.by_quality, q_cnt, q_cel, q_pool_arrs),
+                (constrained_cats, clues.by_category, c_cnt, c_cel, c_pool_arrs),
             ):
-                for key in groups:
-                    row, pool = stats[key], pools[key]
+                for key in constrained:
+                    row = rows[key]
                     count = None if row.count is None else max(0, row.count - counts[key])
                     if row.total_cells is not None:
-                        cells = row.total_cells - occupied[key]
+                        target = max(0, row.total_cells - cells[key])
+                    elif count:
+                        target = rem_cells
                     else:
-                        cells = round(count * pool.mean_cells)
-                    fill(pool, cells, count)
+                        continue
+                    for it in pools[key].draw(self._py_rng, min(rem_cells, target), count,
+                                              exact_cells=row.total_cells is not None):
+                        record(it)
+                        u_val += it.value
+                        rem_cells -= it.occupied_cells
 
-            remaining_count = None if clues.total_items is None else max(0, clues.total_items - used_count)
-            fill(free, target_box - used_cells, remaining_count)
-            sim_box_cells[s] = used_cells
-            sim_unk_cells[s] = used_cells - revealed_size
+            remaining_count = None
+            if clues.total_items is not None:
+                remaining_count = max(0, clues.total_items - sum(q_cnt.values()))
+            for it in free_pool_arr.draw(self._py_rng, rem_cells, remaining_count):
+                record(it)
+                u_val += it.value
+                rem_cells -= it.occupied_cells
 
-            total_v = k_val + sampled_value - revealed_value
-            if quality_totals or category_totals:
-                total_v = fixed_total + _clued_total(
-                    group_values - fixed_values, prior_values, quality_totals, category_totals,
-                    all_qualities_known, all_categories_known,
-                )
+            valid_counts[s] = (
+                rem_cells == 0 and (clues.total_items is None or sum(q_cnt.values()) == clues.total_items)
+                and all((row.count is None or row.count == counts[key])
+                        and (row.total_cells is None or row.total_cells == cells[key])
+                        for rows, counts, cells in ((clues.by_quality, q_cnt, q_cel),
+                                                    (clues.by_category, c_cnt, c_cel))
+                        for key, row in rows.items())
+            )
+
+            # A complete partition of box values already accounts for revealed
+            # items. Adding the reference-floor correction would count it twice.
+            total_v = (sampled_known_value if complete_partition else k_val) + u_val
+
+            log_w = 0.0
+            for rows, values, keys, soft in (
+                (clues.by_quality, q_val, quality_totals, soft_qualities),
+                (clues.by_category, c_val, category_totals, soft_categories),
+            ):
+                for key in keys:
+                    row = rows[key]
+                    delta = row.total_value - values[key]
+                    excess = max(0, abs(delta) - row.total_value_tolerance)
+                    if key in soft:
+                        sigma = max(5000, 0.25 * row.total_value)
+                        log_w -= 0.5 * (excess / sigma) ** 2
+                    else:
+                        total_v += math.copysign(excess, delta)
 
             # Importance weighting for average-value clues
-            log_w = 0.0
             for q, st in clues.by_quality.items():
                 if st.avg_value is not None and q_cnt[q] > 0:
-                    sim_avg = group_values[q].sum() / q_cnt[q]
+                    sim_avg = q_val[q] / q_cnt[q]
                     sigma = max(5000.0, 0.25 * st.avg_value)
                     log_w -= 0.5 * ((sim_avg - st.avg_value) / sigma) ** 2
             for cid, st in clues.by_category.items():
                 if st.avg_value is not None and c_cnt[cid] > 0:
-                    sim_avg = group_values[:, cid].sum() / c_cnt[cid]
+                    sim_avg = c_val[cid] / c_cnt[cid]
                     sigma = max(5000.0, 0.25 * st.avg_value)
                     log_w -= 0.5 * ((sim_avg - st.avg_value) / sigma) ** 2
             for sz, st in clues.by_cell_size.items():
@@ -479,9 +520,21 @@ class AuctionPredictor:
                     log_w -= 0.5 * ((sim_avg - st.avg_value) / sigma) ** 2
 
             sim_totals[s] = max(float(clues.ref_min or 0), total_v)
-            sim_knowns[s] = min(k_val, sim_totals[s])
+            sim_knowns[s] = k_val
             sim_unknowns[s] = max(0.0, sim_totals[s] - k_val)
             sim_weights[s] = math.exp(max(-30.0, log_w))
+
+        if groups and not valid_combos.any():
+            result = self._predict(state, n_sim, use_combinations=False)
+            result.notes.append("盘面与小组线索未找到兼容样本，已回退至近似估计")
+            return result
+        if valid_combos.any():
+            sim_weights[~valid_combos] = 0
+        feasible = valid_counts & valid_combos
+        if feasible.any():
+            sim_weights[~feasible] = 0
+        else:
+            notes.append("没有样本同时满足占格与件数线索，当前区间为近似估计")
 
         # Normalize importance weights
         w_sum = sim_weights.sum()

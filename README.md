@@ -7,19 +7,24 @@
 
 **v0.2.1 同步上游** —— 合并「占格数」分组识别（见第六节）。
 
-**v0.2.2 同步上游** —— 合并多场馆支持（富豪场/新贵场/大众场），并修掉大众场必崩的除零 bug
-（见第七节）。
+**v0.2.2 同步上游** —— 合并多场馆支持，并修掉大众场必崩的除零 bug（见第六节）。
+
+**v0.3.0 合并上游算法层** —— 接入联合线索推理（动态规划精确采样）、富豪场先验按实战数据
+重校准、视觉识别加严。预测速度同时从 1.6s 降到 0.46s。详见第七节。
 
 ---
 
 ## 关于本项目
 
-本仓库是社区版 `zzz-auction-predictor` v0.2.2 的**改造分支**，在原版基础上做了三件事：
+本仓库是社区版 `zzz-auction-predictor` 的**改造分支**。上游算法层（v0.3.0 起）来自
+`Secrtect/zzz-auction-predictor` 的 `codex/joint-clue-inference` 分支，工程层由本仓库维护。
+
+在原版基础上做了三件事：
 
 1. **修掉三个致命启动问题**（uv 不在 PATH、中文路径导致导入失败、`cv2.imread` 读不了非 ASCII
    路径），详见第三节
 2. **新增悬浮 HUD 模式** —— 单屏玩家不用再切窗口，详见第二、五节
-3. **修掉上游大众场的除零崩溃**，详见第七节
+3. **同步上游算法演进** —— 多场馆、占格数识别、联合线索推理，详见第六、七节
 
 > ⚠️ **版权说明**
 >
@@ -126,18 +131,29 @@ raw : E:\我的项目\zzz-auction\src     (UTF-8 字节)
 ```
 启动.bat                 普通模式（浏览器控制台）
 启动悬浮窗.bat           悬浮 HUD 模式
+MODEL_AND_RULES.md       上游的游戏规则与算法建模说明
+PNG_PRIOR_GUIDE.md       上游的先验校准指南
 data/bidking_collectibles.json   355 件藏品数据库
 data/templates/          6 大品类图标模板
 data/sprites/ + sprites_index.json   藏品图标库（精确匹配用）
-src/zzz_auction/catalog.py    藏品加载、过滤、多场馆先验（富豪/新贵/大众）
-src/zzz_auction/predictor.py  12×10 紧密排布估算与蒙特卡洛约束求解
-src/zzz_auction/vision.py     盘面分割、品质/虚线/图标识别与 OCR 线索解析
-src/zzz_auction/capture.py    mss 低频后台截屏
-src/zzz_auction/server.py     FastAPI 后端
+src/zzz_auction/catalog.py      藏品加载、过滤、多场馆先验（富豪/新贵/大众）
+src/zzz_auction/combinations.py 联合线索推理：组合枚举 + 格数分布动态规划
+src/zzz_auction/predictor.py    12×10 紧密排布估算与蒙特卡洛约束求解
+src/zzz_auction/vision.py       盘面分割、品质/虚线/图标识别与 OCR 线索解析
+src/zzz_auction/capture.py      mss 低频后台截屏
+src/zzz_auction/server.py       FastAPI 后端
 src/zzz_auction/static/index.html   完整网页控制台
 src/zzz_auction/static/hud.html     悬浮 HUD 精简界面
-src/zzz_auction/overlay.py    悬浮窗（WebView2 + 原生窗口属性）
-src/zzz_auction/winutil.py    置顶 / 透明度 / 鼠标穿透 / 截图排除 / 全局热键
+src/zzz_auction/overlay.py      悬浮窗（WebView2 + 原生窗口属性）
+src/zzz_auction/winutil.py      置顶 / 透明度 / 鼠标穿透 / 截图排除 / 全局热键
+tests/test_joint_clues.py       联合线索推理的回归测试（8 项）
+research/replay.py              四局录像的基准回放脚本
+```
+
+跑测试：
+
+```bash
+.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
 ## 五、悬浮窗是怎么实现的
@@ -160,7 +176,7 @@ src/zzz_auction/winutil.py    置顶 / 透明度 / 鼠标穿透 / 截图排除 /
 Win32 按「CSS 像素 × devicePixelRatio」重新设定，页面再把自身内容高度回调给后端，
 保证任何缩放下都不会裁掉底部。
 
-## 六、上游 v0.2.1 的改动：「占格数」分组
+## 六、「占格数」分组识别
 
 上游 v0.2.1 补上了之前 OCR 完全没读到的一块：「已有线索 → 表格」里的**第三组「占格数」**。
 原来只解析「稀有度」和「类型」两组，占格数那一整组数据是丢的。
@@ -195,23 +211,23 @@ Win32 按「CSS 像素 × devicePixelRatio」重新设定，页面再把自身�
 **验证情况**：`_count_size_icon_cells` 已用合成图逐个验证
 1 / 2 / 4 / 6 / 9 / 12 格，全部识别正确，空白图标返回 `None`。
 
-> ⚠️ 注意：`predictor.py` 没有跟着改，`by_cell_size` 里的 `count` / `total_cells` /
-> `total_value` 目前只用于界面展示，**没有参与蒙特卡洛求解**（只有 `avg_value` 用于重要性加权）。
-> 也就是说占格数线索现在能让界面更准，但不会改变预测数字。想让求解器也用上得另外改。
+> ⚠️ 注意：`by_cell_size` 里的 `count` / `total_cells` / `total_value` 目前只用于界面展示，
+> **没有参与蒙特卡洛求解**（只有 `avg_value` 用于重要性加权）。品质组和品类组的线索
+> 已经走完整的联合推理（见第八节），但「按占格数」这一维度还没接进去。
 
-## 七、上游 v0.2.2 的改动：多场馆 + 一个必崩的 bug
+## 七、多场馆与先验校准
 
-### 1. 三个场馆
-
-上游把「新贵场」硬编码的先验拆成了 `VENUE_PROFILES`，并新增 `value_decay_alpha`：
+上游把「新贵场」硬编码的先验拆成了 `VENUE_PROFILES`，并新增 `value_decay_alpha`。
+**v0.3.0 起富豪场先验按实战数据重校准**（20 张 post-patch 截图、705 件藏品，
+平均 7.64M / 中位 7.19M / 平均占格 103.7）：
 
 | 场馆 | C | B | A | S | Z | alpha |
 | --- | --- | --- | --- | --- | --- | --- |
-| 富豪场 `fuhao` | 0.32 | 0.32 | 0.23 | 0.105 | 0.025 | 1.00 |
+| 富豪场 `fuhao` | **0.130** | **0.128** | **0.373** | **0.326** | **0.043** | **0.14** |
 | 新贵场 `xingui` | 0.44 | 0.36 | 0.16 | 0.035 | 0.005 | 0.65 |
-| 大众场 `dazhong` | 0.62 | 0.28 | 0.09 | 0.01 | **0.0** | 0.65 |
+| 大众场 `dazhong` | 0.62 | 0.28 | 0.09 | 0.01 | 0.0 | 0.65 |
 
-新增的 `value_decay_alpha` 是同品质内部的**反向价值衰减**：
+`value_decay_alpha` 是同品质内部的**反向价值衰减**：
 
 ```python
 val_factor = 1.0 / ((max(1000, item.value) / 100000.0) ** alpha)
@@ -220,56 +236,102 @@ val_factor = 1.0 / ((max(1000, item.value) / 100000.0) ** alpha)
 意思是「同一品质里，越贵的藏品越稀有」。品质层面的总量仍然严格等于 `tier_probs`，
 所以这个参数只改变**品质内部**的分布。
 
-**实测影响**（同一盘面，1500 次模拟）：
+> ⚠️ **富豪场先验变化极大**：旧版假设「C+B 占 64%」，实测是「A+S 占 70%」。
+> 同一块盘面，旧先验算出来 414 万，新先验 780 万，**差 88%**。
+> 游戏改概率后旧先验会严重低估，务必用新版本。
 
-| 场馆 | 期望总价值 | 相对新贵场 |
-| --- | --- | --- |
-| 富豪场 | 4,143,383 | +15.7% |
-| 新贵场 | 3,581,599 | — |
-| 大众场 | 3,341,509 | −6.7% |
-
-> ⚠️ **重要**：新贵场的品质参数和旧版**一模一样**，但因为多了 `alpha=0.65` 的价值衰减，
-> 预测值比旧版**低 7.5%**。如果发现更新后数字普遍偏保守，就是这个参数造成的。
-> 它是作者的先验假设、没有数据验证，需要调整可直接改 `VENUE_PROFILES[...]["value_decay_alpha"]`。
-> 设成 `0.0` 即退回旧版行为。
-
-默认场馆是 **富豪场**（`DEFAULT_VENUE = "fuhao"`），不是原来的新贵场。切换方式：
+默认场馆是 **富豪场**（`DEFAULT_VENUE = "fuhao"`）。切换方式：
 控制台左上角下拉框，或者点悬浮 HUD 顶栏的金色场次标签循环切换。
 
-### 2. 大众场会直接崩溃（已修复）
+### 关于大众场的除零崩溃（历史问题，已随采样器重写消失）
 
-这是上游 v0.2.2 最严重的问题，实测必现：
+v0.2.2 时大众场会必现 `ValueError: Probabilities contain NaN`：
 
+1. 大众场把 Z 级概率设成 `0.0` → 47 件 Z 级藏品权重全是 0
+2. 12 格的藏品只有 S 级和 Z 级才有
+3. S 级线索饱和被排除后，可用池里 12 格只剩权重为 0 的 Z 级
+4. `p /= p.sum()` 变成 `0/0` → NaN → numpy 拒绝
+
+v0.3.0 用 `FillPool` 的动态规划后向采样整体替换了旧的 `_sample_to_fill_cells`，
+`p.sum() == 0` 的分支从设计上就不存在了。另外 `catalog._compute_tier_norms()`
+仍保留了 `1e-6` 下限作为双保险。
+
+## 八、联合线索推理（v0.3.0 核心）
+
+这是上游这轮最重要的升级，新增 `combinations.py`，把「线索」从**加权近似**变成**精确约束**。
+
+### 1. `SmallGroup`：小分组的组合枚举
+
+对已知「1 或 2 件」且给出格数/总价/均价的品质组和品类组，直接枚举所有
+允许重复的图鉴组合（`combinations_with_replacement`），逐个筛掉不满足约束的：
+
+```python
+for combo in combinations_with_replacement(items, row.count):
+    cells = sum(it.occupied_cells for it in combo)
+    if row.total_cells is not None and cells != row.total_cells: continue
+    total = sum(it.value for it in combo)
+    if row.total_value is not None and abs(total - row.total_value) > row.total_value_tolerance: continue
+    if row.avg_value is not None and abs(total / row.count - row.avg_value) > row.avg_value_tolerance: continue
 ```
-ValueError: Probabilities contain NaN
-  predictor.py:139  idx = int(self.rng.choice(n, p=p))
+
+然后构建「观测到某件之后，剩下还能是什么」的条件分布 —— 这样盘面上已经露出的
+那一件会被精确扣掉，而不是靠概率近似。
+
+新增的 `total_value_tolerance` / `avg_value_tolerance` 用来处理游戏里的缩写显示：
+`325.83K` 这种写法四舍五入和截断都有可能，所以容许末位的 1 个显示单位。
+
+### 2. `FillPool`：格数分布动态规划 + 后向采样
+
+旧的 `_sample_to_fill_cells` 是「按离目标格数越近权重越大」的启发式，抽出来的
+k 件物品格数总和**只能近似**等于目标值。
+
+`FillPool` 改成了精确做法。先卷积算出「抽 k 件物品总占格 = c」的完整概率分布：
+
+```python
+for size, weight in self.size_mass.items():
+    layer[size:] += weight * prev[:-size]   # 标准卷积 DP
+self.mass.append(layer)
 ```
 
-**成因链条**：
+采样时做**后向采样**：每一步只在「选了这个尺寸之后，剩下的还能填满」的选项里按概率挑，
+保证最终总格数**精确等于**目标值：
 
-1. 大众场把 Z 级概率设成 `0.0` → `_tier_norm[5] = 0` → 47 件 Z 级藏品的权重**全是 0**
-2. 12 格的藏品只有 S 级和 Z 级才有（C/B/A 都是 1/2/4/6/9 格）
-3. 一旦 S 级线索饱和被排除，`free_pool` 里 12 格就**只剩权重为 0 的 Z 级**
-4. 采样时 `p = probs * mask` 全是 0 → `p /= p.sum()` 就是 `0/0` → NaN
-5. numpy 的 `rng.choice` 拒绝 NaN 概率 → 抛异常
+```python
+sizes = [s for s in self.by_size if s <= cells and self.mass[remaining][cells - s]]
+weights = [self.size_mass[s] * self.mass[remaining][cells - s] for s in sizes]
+size = rng.choices(sizes, weights=weights)[0]
+```
 
-**后果**：`predict()` 抛异常，`/api/clue` 直接 500，连续捕获时预测永久失败。
+线索互相矛盾时（比如表格说 12 件 27 格，但盘面已露出 13 件 29 格），会退到最接近的
+可行预算，并在 `notes` 里提示「近似估计」。
 
-**修法（两层）**：
+### 3. 附带收益：快 3.5 倍
 
-- `predictor.py`：`_sample_to_fill_cells()` 的 `target_count` 分支补上除零保护，
-  命中项权重全为 0 时退化为等概率采样（另外两处 `p.sum()` 也一并加了保护）
-- `catalog.py`：`_compute_tier_norms()` 给 `tier_probs` 加 `1e-6` 下限，
-  语义上「实际抽不到」但数值上不会除零
+numpy 向量化的 DP 替掉了原来的 Python 逐次采样循环，1500 次模拟从 **1613ms 降到 460ms**。
 
-修完做了压力测试：**60 个随机盘面 × 3 场馆 = 180 次预测，0 次失败**。
+### 4. 排布范围也按实测收紧
 
-## 八、已知限制
+`OBSERVED_MIN_CELLS = 90` / `OBSERVED_MAX_CELLS = 118`（原来假设 96~120）。
 
-- 单次蒙特卡洛 1500 次模拟在纯 Python 循环下约 1.2~2.2 秒，盘面变化后有短暂延迟。
+## 九、视觉识别的三处加严
+
+| 改动 | 旧 | 新 |
+| --- | --- | --- |
+| 精灵图匹配 | 单 BGR 向量，阈值 0.58 | BGR + 灰度双向量，阈值 0.76 / 0.72，且要求领先次优 0.06 |
+| 虚线判定 | 边缘亮度标准差 > 26 | > 18.5（能认出之前漏掉的 C 级绿虚线） |
+| OCR 分辨率 | 原始帧裁剪 | 统一降到 720p 再识别（像素少 2.25 倍，快约 2 倍） |
+
+另外参考估值那块加了**像素缓存**：数值没变化时直接跳过 OCR。
+
+## 十、已知限制
+
+- 单次蒙特卡洛 1500 次模拟约 0.46 秒，盘面变化后基本无感。
 - 识别严重依赖固定的 16:9 界面布局（以 1280×720 为基准等比缩放），
   非 16:9 分辨率或改了 UI 缩放会失准。
 - 独占全屏下置顶窗口不可见，必须用无边框窗口模式。
 - 「占格数」的白点计数依赖图标亮度（灰度 > 175），如果游戏内 UI 主题变暗可能数不准。
 - **场馆要手动选**：OCR 不识别当前是哪个场，选错了预测会整体偏移（富豪 vs 大众差 20%+）。
-- `value_decay_alpha` 三个值都是经验值，没有用真实对局数据校准过。
+- **置信区间偏窄**：上游自测四局录像，P10–P90 只覆盖 1/4 局（本应覆盖 80%），
+  说明模型偏自信，别把区间当成硬边界。
+- 富豪场先验来自 20 张社区截图，样本可能存在「晒欧」选择偏差；上游自己也注明
+  两批校准样本有重叠，仍需独立对局验证。

@@ -177,8 +177,10 @@ def add_manual_clue(req: ManualClueReq):
                 st.total_cells = req.total_cells
             if req.total_value is not None:
                 st.total_value = req.total_value
+                st.total_value_tolerance = 0
             if req.avg_value is not None:
                 st.avg_value = req.avg_value
+                st.avg_value_tolerance = 1
         elif req.kind == "category" and req.key:
             cid = int(req.key)
             st = clues.by_category.setdefault(cid, StatRow())
@@ -188,20 +190,24 @@ def add_manual_clue(req: ManualClueReq):
                 st.total_cells = req.total_cells
             if req.total_value is not None:
                 st.total_value = req.total_value
+                st.total_value_tolerance = 0
             if req.avg_value is not None:
                 st.avg_value = req.avg_value
+                st.avg_value_tolerance = 1
         elif req.kind == "cell_size" and req.key:
             sz = int(req.key)
             st = clues.by_cell_size.setdefault(sz, StatRow())
             if req.avg_value is not None:
                 st.avg_value = req.avg_value
+                st.avg_value_tolerance = 1
             if req.count is not None:
                 st.count = req.count
-            # 占格数分组现在也带总格数/总价值，手动补充时一并落库
+            # 占格数分组也带总格数/总价值，手动补充时一并落库
             if req.total_cells is not None:
                 st.total_cells = req.total_cells
             if req.total_value is not None:
                 st.total_value = req.total_value
+                st.total_value_tolerance = 0
         engine.tracker.state.in_auction = True
     engine.recompute()
     return get_state()
