@@ -16,8 +16,7 @@
 
 ## 关于本项目
 
-本仓库是社区版 `zzz-auction-predictor` 的**改造分支**。上游算法层（v0.3.0 起）来自
-`Secrtect/zzz-auction-predictor` 的 `codex/joint-clue-inference` 分支，工程层由本仓库维护。
+本仓库是社区版 `zzz-auction-predictor` 的**改造分支**。上游算法层分支，工程层由本仓库维护。
 
 在原版基础上做了三件事：
 
