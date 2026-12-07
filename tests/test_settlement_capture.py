@@ -55,8 +55,9 @@ class SaveSampleTests(unittest.TestCase):
 
     def test_save_creates_png_and_index(self):
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
-        items = _items([(1, 1, True)] * 100)
-        rec = sc.save_sample(frame, "fuhao", "富豪场", items, 7_805_060,
+        stats = {"ok": True, "cells": 100, "unknown": 3,
+                 "qualities": {1: 20, 3: 40, 4: 37}}
+        rec = sc.save_sample(frame, "fuhao", "富豪场", stats, 7_805_060,
                              {"predicted_total": 8_264_305})
 
         self.assertTrue(rec["file"].startswith("fuhao_"))
@@ -70,23 +71,36 @@ class SaveSampleTests(unittest.TestCase):
         self.assertEqual(s["venue"], "fuhao")
         self.assertEqual(s["settlement_value"], 7_805_060)
         self.assertEqual(s["board_cells"], 100)
+        self.assertEqual(s["unknown_cells"], 3)
         self.assertEqual(s["predicted_total"], 8_264_305)
-        self.assertEqual(s["qualities"], {"1": 100})
+        self.assertEqual(s["qualities"], {"1": 20, "3": 40, "4": 37})
 
     def test_multiple_saves_append(self):
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
-        items = _items([(1, 2, True)] * 100)
+        stats = {"ok": True, "cells": 100, "unknown": 0, "qualities": {2: 100}}
         for venue, val in (("fuhao", 1000), ("xingui", 2000)):
-            sc.save_sample(frame, venue, venue, items, val)
+            sc.save_sample(frame, venue, venue, stats, val)
         samples = sc.list_samples()
         self.assertEqual(len(samples), 2)
         self.assertEqual({s["venue"] for s in samples}, {"fuhao", "xingui"})
 
     def test_unknown_value_still_saves(self):
         frame = np.zeros((720, 1280, 3), dtype=np.uint8)
-        items = _items([(1, 1, True)] * 100)
-        rec = sc.save_sample(frame, "dazhong", "大众场", items, None)
+        stats = {"ok": True, "cells": 100, "unknown": 0, "qualities": {1: 100}}
+        rec = sc.save_sample(frame, "dazhong", "大众场", stats, None)
         self.assertIn("unknown", rec["file"])
+
+
+class AnalyzeBoardTests(unittest.TestCase):
+    def test_returns_reason_when_no_debrief(self):
+        class P:
+            def _classify_cell_color(self, hsv, r, c):
+                return "empty", None
+
+        # 全黑图找不到黄色 DEBRIEF 标签，应返回 ok=False 并说明原因
+        r = sc.analyze_settlement_board(P(), np.zeros((720, 1280, 3), np.uint8))
+        self.assertFalse(r["ok"])
+        self.assertIn("DEBRIEF", r["reason"])
 
 
 class ExtractValueTests(unittest.TestCase):

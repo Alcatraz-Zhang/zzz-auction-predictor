@@ -89,12 +89,16 @@ class AppEngine:
     def _capture_settlement_sample(self, frame_bgr, state) -> None:
         """结算页触发：只有在「全部揭示 + 拿到结算值」时才落盘。"""
         try:
-            if not samples.board_fully_revealed(state.board_items):
-                # 还有虚线/灰框，说明没全显示，存了也没法当基准
+            stats = samples.analyze_settlement_board(self.parser, frame_bgr)
+            if not stats.get("ok"):
+                self.last_sample_error = stats.get("reason") or "结算盘面解析失败"
                 return
             value = samples.extract_settlement_value(self.parser, frame_bgr)
             if value is None:
-                self.last_sample_error = "已识别完整盘面，但没读到「盲盒价值」数字"
+                self.last_sample_error = (
+                    "盘面已完整，但没读到「盲盒价值」数字（两列金额可能粘连），"
+                    "可稍等画面稳定后手动补存"
+                )
                 return
             pred = self.last_prediction
             extra = {
@@ -106,7 +110,7 @@ class AppEngine:
             }
             name = self.catalog.venue
             label = {"fuhao": "富豪场", "xingui": "新贵场", "dazhong": "大众场"}.get(name, name)
-            samples.save_sample(frame_bgr, name, label, state.board_items, value, extra)
+            samples.save_sample(frame_bgr, name, label, stats, value, extra)
             self._sample_saved = True
             self.last_sample_error = None
         except Exception as exc:   # 采集失败绝不影响主流程
@@ -277,11 +281,9 @@ def capture_sample_now():
         state = engine.tracker.state
     if frame is None:
         raise HTTPException(status_code=400, detail="还没有截到任何画面")
-    if not samples.board_fully_revealed(state.board_items):
-        raise HTTPException(
-            status_code=400,
-            detail="当前盘面还没全部揭示（存在虚线或灰框），这张存下来没有校准价值",
-        )
+    stats = samples.analyze_settlement_board(engine.parser, frame)
+    if not stats.get("ok"):
+        raise HTTPException(status_code=400, detail=stats.get("reason") or "结算盘面解析失败")
     value = samples.extract_settlement_value(engine.parser, frame)
     pred = engine.last_prediction
     extra = {
@@ -294,7 +296,7 @@ def capture_sample_now():
     }
     venue = engine.catalog.venue
     label = {"fuhao": "富豪场", "xingui": "新贵场", "dazhong": "大众场"}.get(venue, venue)
-    rec = samples.save_sample(frame, venue, label, state.board_items, value, extra)
+    rec = samples.save_sample(frame, venue, label, stats, value, extra)
     with engine._compute_lock:
         engine._sample_saved = True
     return {"ok": True, "record": rec}
