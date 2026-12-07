@@ -1014,6 +1014,12 @@ class MatchStateTracker:
         if screen_type == "debrief":
             self.state.screen_type = "debrief"
             self.state.in_auction = False
+            # 结算页会把全部藏品揭示出来，这里主动解析一次，
+            # 供「反哺训练样本采集」判断是否已完整显示（不参与预测）。
+            if self.parser.is_board_complete(frame_bgr):
+                items = self.parser.parse_board(frame_bgr)
+                if items:
+                    self.state.board_items = items
             self.state.last_updated = now
             return self.state
 

@@ -221,6 +221,7 @@ PNG_PRIOR_GUIDE.md       上游的先验校准指南
 data/bidking_collectibles.json   355 件藏品数据库
 data/templates/          6 大品类图标模板
 data/sprites/ + sprites_index.json   藏品图标库 349 张 / 355 件（98.3% 覆盖）
+data/settlement_samples/         结算样本（PNG + index.json，反哺校准用）
 src/zzz_auction/catalog.py      藏品加载、过滤、多场馆先验（富豪/新贵/大众）
 src/zzz_auction/combinations.py 联合线索推理：组合枚举 + 格数分布动态规划
 src/zzz_auction/predictor.py    12×10 紧密排布估算与蒙特卡洛约束求解
@@ -229,6 +230,9 @@ src/zzz_auction/capture.py      mss 低频后台截屏
 src/zzz_auction/server.py       FastAPI 后端
 src/zzz_auction/static/index.html   完整网页控制台
 src/zzz_auction/static/hud.html     悬浮 HUD 精简界面
+src/zzz_auction/hero_skills.py   12 位竞拍角色技能的隐含约束推导
+src/zzz_auction/solver_utils.py   位棋盘铺满判定 / 显示精度还原 / 等价类
+src/zzz_auction/settlement_capture.py  结算截图采集（反哺先验校准）
 src/zzz_auction/config.py       热键/透明度/位置配置（hud_config.json）
 src/zzz_auction/overlay.py      悬浮窗（WebView2 + 原生窗口属性）
 src/zzz_auction/winutil.py      置顶 / 透明度 / 鼠标穿透 / 截图排除 / 可换绑热键
@@ -440,7 +444,91 @@ numpy 向量化的 DP 替掉了原来的 Python 逐次采样循环，1500 次模
 > 注：57.5% 这个绝对值不代表真实盘面表现。测试用的是「精灵图缩放后贴回格子」的
 > 人造场景，中间经历了两次缩放损失；真实盘面是游戏直接渲染的，与精灵图更接近。
 
-## 十一、外部 PR 的合并说明
+## 十一、竞拍角色技能（12 位）
+
+游戏里每位角色有一个技能，会改变「哪些藏品已被揭示」。工具现在能把这个维度纳入推理。
+
+用法：控制台顶部「无角色技能」下拉框选当前角色即可，**切换后立即重算**。
+不选也不影响基础预测，只是少了技能带来的额外约束。
+
+12 位角色的技能档案（`hero_skills.py`）：
+
+| 角色 | 技能 | 效果 |
+| --- | --- | --- |
+| 挽昼 | 高阶线索 | 个人线索只会刷新 4 星及以上 |
+| 蕾米埃尔·丹 | 品质全显 | 第 4 回合显示全部藏品品质 |
+| 星见雅 | 逐级揭示 | 第 1/2/3 回合依次显示 C/B/A 级轮廓与品质 |
+| 薇薇安·班希 | 线索窃取 | 第 2/3 回合各偷一位玩家的线索 |
+| 卡芙卡 | Z级检测 | 第 1 回合获知 Z 级数量 |
+
+（其余 7 位见 `list_hero_skills()`）
+
+实现上是纯函数，不改动原始状态：
+
+```python
+def effective_clues_with_hero_skill(clues, hero_skill_id, round_num, board_items=()) -> AggregateClues:
+    """返回叠加了技能隐含约束的新 AggregateClues，绝不改动入参。"""
+```
+
+引擎在每次预测前用它包一层线索，再把新 state 交给预测器。
+
+### 同时接入的零依赖工具（`solver_utils.py`）
+
+从上游 CP-SAT 求解器里摘出来的纯数学部分，**不需要任何新依赖**：
+
+| 函数 | 作用 |
+| --- | --- |
+| `can_tile_board` / `rect_to_mask` | 120 位位棋盘，精确判定给定形状组合能否铺满 |
+| `infer_ulp` / `avg_bounds` / `snap_avg_total` | 还原游戏显示精度：`325.83K` 这类缩写既可能四舍五入也可能截断，给出容差区间 |
+| `build_equiv_classes` | 同品质+同品类+同尺寸+同价值的藏品合并成等价类 |
+| `_shape_upper_bounds` / `_fast_choice` | 尺寸上界与 CDF 快速抽样 |
+
+## 十二、结算样本采集（反哺先验校准）
+
+上游那套富豪场先验就是拿 20 张实战结算截图拟合出来的。现在工具能自动帮你攒这个数据集。
+
+**自动采集**：结算页（`BID WON` / `BID LOST`）出现时，满足下面两个条件才落盘——
+
+1. **全部藏品已揭示**：每件都是实线框且品质已知，**没有虚线、没有灰框**
+2. **读到了「盲盒价值」数字**
+
+任一条件不满足就不存。理由很直接：信息不全的截图没法当基准，存了反而污染样本。
+
+**保存位置**：`data/settlement_samples/`
+
+**文件命名**：`{场次}_{时间}_{结算值}.png`
+
+```
+fuhao_20261207-141230_7805060.png     ← 富豪场，结算 780.5 万
+xingui_20261207-150211_4378100.png    ← 新贵场，结算 437.8 万
+```
+
+**同时写 `index.json`**，记录每张图的完整上下文：
+
+```json
+{
+  "file": "fuhao_20261207-141230_7805060.png",
+  "venue": "fuhao", "venue_name": "富豪场",
+  "settlement_value": 7805060,
+  "board_cells": 104, "item_count": 28,
+  "qualities": {"1": 5, "2": 8, "3": 11, "4": 3, "5": 1},
+  "size_histogram": {"1": 12, "2": 9, "4": 5, "6": 2},
+  "predicted_total": 8264305,
+  "predicted_p25": 7898400, "predicted_p75": 7983800,
+  "hero_skill_id": null,
+  "clues": { ... }
+}
+```
+
+有了这些字段，以后可以直接算「预测 vs 实际」的误差分布、按场次重新拟合
+`tier_probs` 和 `value_decay_alpha`，不用再翻图人工统计。
+
+**手动补存**：控制台右下「训练样本采集」卡片里有个按钮，自动采集漏掉时可以手动存当前帧。
+如果盘面还没全揭示，会明确拒绝并说明原因。
+
+**为什么要提交到仓库**：样本越多先验越准，而且换机器/重装后不用重新攒。
+
+## 十三、外部 PR 的合并说明
 
 仓库合并了贡献者 `drdavid-kor` 的 PR #1 / #3（提交 `2c958ea`），处理如下：
 
@@ -473,7 +561,7 @@ PR 的 `predictor.py` 是在旧的 `_sample_to_fill_cells` 架构上重写的（
    件数预算约束，导致空盲盒也能抽出 9000 价值。现锁死为 0 格。
 2. **已知总件数时格数上界未收敛** —— 上界现在会取 `min(118, 件数 × 12)`。
 
-## 十二、已知限制
+## 十四、已知限制
 
 - 单次蒙特卡洛 1500 次模拟约 0.46 秒，盘面变化后基本无感。
 - 识别严重依赖固定的 16:9 界面布局（以 1280×720 为基准等比缩放），

@@ -14,6 +14,8 @@ from pydantic import BaseModel
 from .capture import ScreenCaptureWorker, list_monitors
 from .catalog import CollectibleCatalog, VENUE_PROFILES
 from .config import hotkey_items, load_config, save_config
+from .hero_skills import effective_clues_with_hero_skill, list_hero_skills
+from . import settlement_capture as samples
 from .models import (
     CATEGORY_NAMES,
     LABEL_TO_QUALITY,
@@ -44,6 +46,22 @@ class AppEngine:
         self._state_snapshot: dict = self.tracker.state.model_dump()
         self._pred_snapshot: Optional[dict] = None
         self.worker = ScreenCaptureWorker(on_frame=self._on_frame, monitor_index=1, interval_sec=1.0)
+        # 当前竞拍角色技能（None = 未选，不做技能约束推导）
+        self.hero_skill_id: Optional[str] = None
+        # 反哺训练：本局是否已保存结算样本 / 最近一帧（供手动补存）
+        self._sample_saved = False
+        self.last_frame = None
+        self.last_sample_error: Optional[str] = None
+
+    def _state_with_hero(self) -> MatchState:
+        """把技能隐含约束叠加到线索上，返回一份新 state（不改动原始状态）。"""
+        state = self.tracker.state
+        if not self.hero_skill_id:
+            return state
+        effective = effective_clues_with_hero_skill(
+            state.clues, self.hero_skill_id, state.round_num, state.board_items
+        )
+        return state.model_copy(update={"clues": effective})
 
     def _publish_snapshot(self, state: MatchState, pred: Optional[PredictionResult]) -> None:
         st_dict = state.model_dump()
@@ -55,18 +73,49 @@ class AppEngine:
 
     def _on_frame(self, frame_bgr) -> None:
         with self._compute_lock:
+            self.last_frame = frame_bgr
             state = self.tracker.update(frame_bgr)
+            if state.in_auction:
+                self._sample_saved = False   # 新一局开始，允许再次采集
+            elif state.screen_type == "debrief" and not self._sample_saved:
+                self._capture_settlement_sample(frame_bgr, state)
             pred = self.last_prediction
             if state.in_auction and (self.tracker.last_changed or pred is None):
                 t0 = time.perf_counter()
-                pred = self.predictor.predict(state, n_sim=1500)
+                pred = self.predictor.predict(self._state_with_hero(), n_sim=1500)
                 self.last_predict_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             self._publish_snapshot(state, pred)
+
+    def _capture_settlement_sample(self, frame_bgr, state) -> None:
+        """结算页触发：只有在「全部揭示 + 拿到结算值」时才落盘。"""
+        try:
+            if not samples.board_fully_revealed(state.board_items):
+                # 还有虚线/灰框，说明没全显示，存了也没法当基准
+                return
+            value = samples.extract_settlement_value(self.parser, frame_bgr)
+            if value is None:
+                self.last_sample_error = "已识别完整盘面，但没读到「盲盒价值」数字"
+                return
+            pred = self.last_prediction
+            extra = {
+                "predicted_total": round(pred.expected_total) if pred else None,
+                "predicted_p25": round(pred.p25) if pred else None,
+                "predicted_p75": round(pred.p75) if pred else None,
+                "hero_skill_id": self.hero_skill_id,
+                "clues": state.clues.model_dump(),
+            }
+            name = self.catalog.venue
+            label = {"fuhao": "富豪场", "xingui": "新贵场", "dazhong": "大众场"}.get(name, name)
+            samples.save_sample(frame_bgr, name, label, state.board_items, value, extra)
+            self._sample_saved = True
+            self.last_sample_error = None
+        except Exception as exc:   # 采集失败绝不影响主流程
+            self.last_sample_error = str(exc)
 
     def recompute(self) -> Optional[PredictionResult]:
         with self._compute_lock:
             t0 = time.perf_counter()
-            pred = self.predictor.predict(self.tracker.state, n_sim=1500)
+            pred = self.predictor.predict(self._state_with_hero(), n_sim=1500)
             self.last_predict_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             self._publish_snapshot(self.tracker.state, pred)
             return pred
@@ -74,6 +123,7 @@ class AppEngine:
     def reset(self) -> None:
         with self._compute_lock:
             self.tracker.reset()
+            self._sample_saved = False
             self._publish_snapshot(self.tracker.state, None)
 
 
@@ -188,6 +238,66 @@ def probe_hud_hotkey(req: HudConfigReq):
         parsed = parse_hotkey(spec)
         result[name] = None if parsed is None else probe_hotkey(*parsed)
     return {"available": result}
+
+
+class HeroReq(BaseModel):
+    skill_id: Optional[str] = None
+
+
+@app.post("/api/hero")
+def set_hero(req: HeroReq):
+    """设置当前竞拍角色技能；传 null 表示清除。"""
+    if req.skill_id is not None and not any(
+        h["id"] == req.skill_id for h in list_hero_skills()
+    ):
+        raise HTTPException(status_code=400, detail="未知的角色技能")
+    with engine._compute_lock:
+        engine.hero_skill_id = req.skill_id
+    if engine.tracker.state.in_auction:
+        engine.recompute()
+    return get_state()
+
+
+@app.get("/api/samples")
+def get_samples():
+    items = samples.list_samples()
+    return {
+        "dir": str(samples.SAMPLES_DIR),
+        "count": len(items),
+        "samples": items[-30:],
+        "last_error": engine.last_sample_error,
+    }
+
+
+@app.post("/api/samples/capture")
+def capture_sample_now():
+    """手动补存：用最近一帧结算画面保存样本（自动采集失败时兜底）。"""
+    with engine._compute_lock:
+        frame = engine.last_frame
+        state = engine.tracker.state
+    if frame is None:
+        raise HTTPException(status_code=400, detail="还没有截到任何画面")
+    if not samples.board_fully_revealed(state.board_items):
+        raise HTTPException(
+            status_code=400,
+            detail="当前盘面还没全部揭示（存在虚线或灰框），这张存下来没有校准价值",
+        )
+    value = samples.extract_settlement_value(engine.parser, frame)
+    pred = engine.last_prediction
+    extra = {
+        "predicted_total": round(pred.expected_total) if pred else None,
+        "predicted_p25": round(pred.p25) if pred else None,
+        "predicted_p75": round(pred.p75) if pred else None,
+        "hero_skill_id": engine.hero_skill_id,
+        "clues": state.clues.model_dump(),
+        "manual": True,
+    }
+    venue = engine.catalog.venue
+    label = {"fuhao": "富豪场", "xingui": "新贵场", "dazhong": "大众场"}.get(venue, venue)
+    rec = samples.save_sample(frame, venue, label, state.board_items, value, extra)
+    with engine._compute_lock:
+        engine._sample_saved = True
+    return {"ok": True, "record": rec}
 
 
 @app.get("/api/monitors")
@@ -306,6 +416,9 @@ def get_state():
             "category_names": CATEGORY_NAMES,
             "sprites_loaded": len(engine.parser.sprites),
             "venue": engine.catalog.venue,
+            "hero_skill_id": engine.hero_skill_id,
+            "hero_skills": list_hero_skills(),
+            "samples_count": len(samples.list_samples()),
             "venues": [{"id": k, "name": v["name"]} for k, v in VENUE_PROFILES.items()],
         },
     }
