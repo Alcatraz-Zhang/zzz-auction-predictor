@@ -93,15 +93,17 @@ class AppEngine:
             if not stats.get("ok"):
                 self.last_sample_error = stats.get("reason") or "结算盘面解析失败"
                 return
-            value = samples.extract_settlement_value(self.parser, frame_bgr)
-            if value is None:
+            amounts = samples.extract_settlement_amounts(self.parser, frame_bgr)
+            if amounts.get("value") is None:
                 self.last_sample_error = (
-                    "盘面已完整，但没读到「盲盒价值」数字（两列金额可能粘连），"
-                    "可稍等画面稳定后手动补存"
+                    "盘面已完整，但没读到「盲盒价值」数字：%s"
+                    % (amounts.get("reason") or "原因未知")
                 )
                 return
+            value = amounts["value"]
             pred = self.last_prediction
             extra = {
+                "winner_paid": amounts.get("paid"),
                 "predicted_total": round(pred.expected_total) if pred else None,
                 "predicted_p25": round(pred.p25) if pred else None,
                 "predicted_p75": round(pred.p75) if pred else None,
@@ -284,9 +286,11 @@ def capture_sample_now():
     stats = samples.analyze_settlement_board(engine.parser, frame)
     if not stats.get("ok"):
         raise HTTPException(status_code=400, detail=stats.get("reason") or "结算盘面解析失败")
-    value = samples.extract_settlement_value(engine.parser, frame)
+    amounts = samples.extract_settlement_amounts(engine.parser, frame)
+    value = amounts.get("value")
     pred = engine.last_prediction
     extra = {
+        "winner_paid": amounts.get("paid"),
         "predicted_total": round(pred.expected_total) if pred else None,
         "predicted_p25": round(pred.p25) if pred else None,
         "predicted_p75": round(pred.p75) if pred else None,

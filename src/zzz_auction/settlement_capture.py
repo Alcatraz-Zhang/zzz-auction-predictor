@@ -183,73 +183,83 @@ def board_cell_count(items: Sequence[BoardItem]) -> int:
     return sum(it.cells if it.has_outline else 1 for it in items)
 
 
-def _pick_amount(text: str) -> Optional[int]:
-    """从一段 OCR 文本里取一个可信的金额（去掉千分位，排除过小的数）。"""
-    for m in re.finditer(r"([\d][\d,]{3,})", text):
-        digits = re.sub(r"[^\d]", "", m.group(1))
-        if not digits:
+def _parse_amount(text: str) -> Optional[int]:
+    """把 "6,641,250" / "−578,750" 解析成整数。"""
+    t = text.replace(" ", "").replace(",", "")
+    t = t.replace("\u2212", "-").replace("—", "-")   # 全角减号
+    m = re.search(r"-?\d+", t)
+    if not m:
+        return None
+    try:
+        return int(m.group(0))
+    except ValueError:
+        return None
+
+
+# 结算页金额区的布局常量（720p 归一化坐标）。
+# 数值行在标签行下方，两列金额以 x=418 为界：
+#   盲盒价值   x < 418    获拍者花费  x >= 418
+# 用坐标硬分界比「按标签裁 ROI」更抗粘连 —— 两列挨得只有 ~145px，
+# 整块 OCR 很容易把 6,641,250 和 7,220,000 拼成 66412507220000。
+AMOUNT_ROI = (279, 291, 560, 351)
+LABEL_ROW_MAX_Y = 320
+AMOUNT_SPLIT_X = 418
+AMOUNT_MAX = 100_000_000      # 单列金额上限，超过视为粘连
+
+
+def extract_settlement_amounts(parser, frame_bgr: np.ndarray) -> Dict:
+    """读结算页的两列金额。
+
+    返回 ``{"value": 盲盒价值, "paid": 获拍者花费, "reason": 失败原因}``。
+    任一列读不到就是 None —— 宁缺毋滥，错值比没值更糟。
+    """
+    try:
+        entries = parser._ocr_roi(frame_bgr, *AMOUNT_ROI)
+    except Exception as exc:
+        return {"value": None, "paid": None, "reason": "OCR 失败: %s" % exc}
+
+    labels = "".join(t for _, y, t, c in entries if y < LABEL_ROW_MAX_Y and c >= 0.8)
+    if "盲盒价值" not in labels:
+        return {"value": None, "paid": None, "reason": "没识别到「盲盒价值」标签"}
+
+    picked = []
+    oversized = 0
+    for x, y, text, conf in entries:
+        if y < LABEL_ROW_MAX_Y or conf < 0.8:
             continue
-        val = int(digits)
-        if val >= 10_000:          # 盲盒价值不可能小于 1 万
-            return val
-    return None
+        amount = _parse_amount(text)
+        if amount is None or amount < 10_000:
+            continue
+        # 盲盒价值量级上限 1 亿；超过几乎一定是两列数字被 OCR 拼成了一串
+        # （实测 6,641,250 + 7,220,000 → 66412507220000）
+        if amount > AMOUNT_MAX:
+            oversized += 1
+            continue
+        picked.append((x, amount))
+
+    left = [a for x, a in picked if x < AMOUNT_SPLIT_X]
+    right = [a for x, a in picked if x >= AMOUNT_SPLIT_X]
+
+    # 每一列必须恰好一个值；多出来说明 OCR 把一格拆成两段或粘了别的数字
+    value = left[0] if len(left) == 1 else None
+    paid = right[0] if len(right) == 1 else None
+
+    reason = ""
+    if oversized and value is None:
+        reason = "金额疑似被 OCR 拼成一串（%d 个超长数字已丢弃），请稍等画面稳定后手动补存" % oversized
+    elif value is None and paid is None:
+        reason = "两列金额都没读准（OCR 可能把相邻数字粘连）"
+    elif value is None:
+        reason = "盲盒价值这一列读了 %d 个候选值，无法确定" % len(left)
+    elif paid is None:
+        reason = "获拍者花费这一列读了 %d 个候选值，无法确定" % len(right)
+
+    return {"value": value, "paid": paid, "reason": reason}
 
 
 def extract_settlement_value(parser, frame_bgr: np.ndarray) -> Optional[int]:
-    """从结算页 OCR 出「盲盒价值」的数值。
-
-    结算页两列金额挨得很近（盲盒价值 x≈345、获拍者花费 x≈490），
-    直接整块 OCR 会把两串数字粘成一个（实测拿到 66412507220000）。
-    所以先定位「盲盒价值」标签，再只读它正下方的一小块区域。
-    """
-    label = None
-    try:
-        entries = parser._ocr_roi(frame_bgr, 200, 150, 820, 520)
-    except Exception:
-        entries = []
-
-    for bx, by, txt, _score in entries:
-        if "盲盒价值" in txt or "盲盒总价值" in txt:
-            label = (bx, by, txt)
-            break
-
-    if label is not None:
-        bx, by, txt = label
-        # 标签同一 token 里就带了数字
-        inline = _pick_amount(txt)
-        if inline is not None:
-            return inline
-        # 只在标签正下方取一小块，宽度不足以覆盖右侧「获拍者花费」那一列
-        try:
-            sub = parser._ocr_roi(
-                frame_bgr, int(bx - 100), int(by - 6), int(bx + 120), int(by + 56)
-            )
-        except Exception:
-            sub = []
-        cands = []
-        for sx, _sy, stxt, _ssc in sub:
-            val = _pick_amount(stxt)
-            if val is not None:
-                cands.append((abs(sx - bx), val))
-        if cands:
-            cands.sort()
-            return cands[0][1]
-
-    # 兜底：整块扫描，但要求候选值彼此不粘连（优先取第一个合理的）
-    text = " ".join(t for _, _, t, _ in entries)
-    flat = text.replace(" ", "")
-    for pattern in (
-        r"盲盒价值[^\d]{0,6}([\d,]{4,})",
-        r"盲盒总价值[^\d]{0,6}([\d,]{4,})",
-    ):
-        m = re.search(pattern, flat)
-        if m:
-            digits = re.sub(r"[^\d]", "", m.group(1))
-            # 粘连的长串（超过 9 位）几乎肯定是两列合并，截取前 8 位没有意义，
-            # 直接放弃，交给手动补存
-            if digits and len(digits) <= 9:
-                return int(digits)
-    return None
+    """只要盲盒价值的简化入口（保留给旧调用方）。"""
+    return extract_settlement_amounts(parser, frame_bgr).get("value")
 
 
 def _sample_filename(venue: str, value: Optional[int]) -> str:
@@ -307,6 +317,7 @@ def save_sample(
         "venue_name": venue_name,
         "captured_at": datetime.now().isoformat(timespec="seconds"),
         "settlement_value": settlement_value,
+        "winner_paid": (extra or {}).get("winner_paid"),
         "board_cells": int(stats.get("cells") or 0),
         "unknown_cells": int(stats.get("unknown") or 0),
         "qualities": {str(k): int(v) for k, v in sorted(qualities.items())},

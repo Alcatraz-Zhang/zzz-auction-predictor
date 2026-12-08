@@ -104,23 +104,53 @@ class AnalyzeBoardTests(unittest.TestCase):
 
 
 class ExtractValueTests(unittest.TestCase):
-    def test_parses_value_from_ocr_text(self):
-        class FakeParser:
-            def __init__(self, text):
-                self.text = text
+    """金额区布局：标签行 y<320，数值行 y>=320，两列以 x=418 为界。"""
 
-            def _ocr_roi(self, frame, *roi):
-                return [(0, 0, self.text, 0.99)]
-
-        p = FakeParser("盲盒价值 7,805,060")
-        self.assertEqual(sc.extract_settlement_value(p, np.zeros((10, 10, 3), np.uint8)), 7_805_060)
-
-    def test_returns_none_without_text(self):
+    def _parser(self, entries):
         class FakeParser:
             def _ocr_roi(self, frame, *roi):
-                return []
+                return entries
+        return FakeParser()
 
-        self.assertIsNone(sc.extract_settlement_value(FakeParser(), np.zeros((10, 10, 3), np.uint8)))
+    def test_reads_both_columns(self):
+        entries = [
+            (346, 309, "盲盒价值", 0.95), (490, 310, "获拍者花费", 0.95),
+            (345, 334, "6,641,250", 0.95), (490, 332, "7,220,000", 0.95),
+        ]
+        r = sc.extract_settlement_amounts(self._parser(entries), np.zeros((720, 1280, 3), np.uint8))
+        self.assertEqual(r["value"], 6_641_250)
+        self.assertEqual(r["paid"], 7_220_000)
+        self.assertEqual(r["reason"], "")
+
+    def test_rejects_stuck_numbers(self):
+        # 两列被 OCR 拼成一串（issue #7 的原始症状）
+        entries = [
+            (346, 309, "盲盒价值", 0.95), (490, 310, "获拍者花费", 0.95),
+            (400, 334, "6,641,250 7,220,000", 0.95),
+        ]
+        r = sc.extract_settlement_amounts(self._parser(entries), np.zeros((720, 1280, 3), np.uint8))
+        self.assertIsNone(r["value"])
+        self.assertIn("拼成一串", r["reason"])
+
+    def test_missing_label_gives_reason(self):
+        entries = [(345, 334, "6,641,250", 0.95)]
+        r = sc.extract_settlement_amounts(self._parser(entries), np.zeros((720, 1280, 3), np.uint8))
+        self.assertIsNone(r["value"])
+        self.assertIn("盲盒价值", r["reason"])
+
+    def test_low_confidence_dropped(self):
+        entries = [
+            (346, 309, "盲盒价值", 0.95), (490, 310, "获拍者花费", 0.95),
+            (345, 334, "6,641,250", 0.4), (490, 332, "7,220,000", 0.95),
+        ]
+        r = sc.extract_settlement_amounts(self._parser(entries), np.zeros((720, 1280, 3), np.uint8))
+        self.assertIsNone(r["value"])
+        self.assertEqual(r["paid"], 7_220_000)
+
+    def test_negative_profit_parsed(self):
+        from zzz_auction.settlement_capture import _parse_amount
+        self.assertEqual(_parse_amount("-578,750"), -578_750)
+        self.assertEqual(_parse_amount("\u2212578,750"), -578_750)
 
 
 if __name__ == "__main__":
